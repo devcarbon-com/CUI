@@ -143,6 +143,7 @@ cui_app *cui_app_create(const cui_app_desc *desc) {
     if (!ui->platform.set_clipboard) { pi.set_clipboard = cui__app_set_clip; pi.get_clipboard = cui__app_get_clip; }
     else { pi.set_clipboard = ui->platform.set_clipboard; pi.get_clipboard = ui->platform.get_clipboard; }
     if (ui->platform.set_cursor) pi.set_cursor = ui->platform.set_cursor;
+    if (ui->platform.set_edit_doc) pi.set_edit_doc = ui->platform.set_edit_doc;
     if (ui->platform.set_text_input_rect) pi.set_text_input_rect = ui->platform.set_text_input_rect;
     if (ui->platform.draw_emoji) pi.draw_emoji = ui->platform.draw_emoji;
     if (ui->platform.window_frame) pi.window_frame = ui->platform.window_frame;

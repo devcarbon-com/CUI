@@ -256,6 +256,8 @@ cui_ctx *cui_create(const cui_ctx_desc *desc) {
 
 void cui_destroy(cui_ctx *ui) {
     if (!ui) return;
+    cui__free(ui, ui->ime.doc);
+    ui->ime.doc = NULL; ui->ime.doc_cap = 0;
     if (ui->emoji_hook) ui->emoji_hook(ui, 2);
     cui__fonts_shutdown(ui);
     for (int i = 0; i < ui->state_count; i++) {
@@ -717,6 +719,46 @@ void cui_input_text(cui_ctx *ui, const char *utf8) {
     cui__poke(ui);
 }
 
+/* Pending IME edits from the platform layer (queued between frames by the backend and
+ * applied to the focused edit inside the frame by cui__edit_logic). Offsets are in code
+ * points; the selection may be a caret (start == end). */
+void cui_input_selection(cui_ctx *ui, int start_cp, int end_cp) {
+    ui->ime.select.start = start_cp;
+    ui->ime.select.end = end_cp;
+    ui->ime.select.set = true;
+    cui__poke(ui);
+}
+
+void cui_input_replace(cui_ctx *ui, int start_cp, int del_cp, const char *utf8) {
+    if (start_cp < 0 || del_cp < 0) return;   /* a desynced range is a bug upstream, not an edit */
+    ui->ime.replace.start = start_cp;
+    ui->ime.replace.del = del_cp;
+    ui->ime.replace.end_sel = -1;   /* caret after insert unless overridden below */
+    ui->ime.replace.end_sel2 = -1;
+    ui->ime.replace.set = true;
+    const char *src = utf8 ? utf8 : "";
+    size_t n = strlen(src);
+    if (n >= sizeof ui->ime.text) {
+        /* the core applies a pending edit through this buffer: keep the longest
+         * UTF-8-complete prefix, never cut inside a code point */
+        n = sizeof ui->ime.text - 1;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(ui->ime.text, src, n);
+    ui->ime.text[n] = 0;
+    cui__poke(ui);
+}
+
+/* one nativeReplaceRange call: replace a code point range and place the resulting caret
+ * (base/extent in code points) in the same frame, Flutter setEditingState shape; the
+ * IME's tag no longer needs a separate stale \x07 selection report after every key */
+void cui_input_replace_sel(cui_ctx *ui, int start_cp, int del_cp,
+                           const char *utf8, int base_cp, int extent_cp) {
+    cui_input_replace(ui, start_cp, del_cp, utf8);
+    ui->ime.replace.end_sel = base_cp;
+    ui->ime.replace.end_sel2 = extent_cp;
+}
+
 void cui_input_focus(cui_ctx *ui, bool focused) {
     const cui_input_event event = { .kind = CUI_INPUT_FOCUS, .focused = focused };
     if (cui__input_handled(ui, &event)) return;
@@ -1158,10 +1200,27 @@ void cui_end_frame(cui_ctx *ui) {
     cui__paint(ui);
 
     ui->edit_prev = ui->edit != NULL;
+    /* IME document mirror: a fresh copy of the focused edit's document each frame, handed
+     * to the platform over the set_edit_doc hook. Nothing is retained in the struct: the
+     * hook's copy is the only thing that escapes the frame. */
+    const char *doc = NULL;
+    int sel_a = 0, sel_b = 0;
+    bool pw = false;
+    if (ui->platform.set_edit_doc && ui->ime.doc_valid) {
+        doc = ui->ime.doc;
+        sel_a = ui->ime.doc_start_cp;
+        sel_b = ui->ime.doc_end_cp;
+        pw = ui->ime.doc_password;
+    }
+    ui->ime.doc_valid = false;
+    if (ui->platform.set_edit_doc)
+        ui->platform.set_edit_doc(ui->platform.user, doc, sel_a, sel_b, pw, ui->edit);
     /* caret blink, tooltips and toasts ask for wakeups through ui->wakeup */
     if (ui->edit) cui__wake_in(ui, 0.53f - (float)fmod(ui->time - ui->caret_time, 0.53));
 
     /* clear per frame input */
+    ui->ime.select.set = false;
+    ui->ime.replace.set = false;
     for (int i = 0; i < 3; i++) { ui->mpressed[i] = false; ui->mreleased[i] = false; }
     for (int i = 0; i < CUI_TOUCH_MAX; i++) { ui->tpressed[i] = false; ui->treleased[i] = false; }
     ui->scroll_dx = ui->scroll_dy = 0;

@@ -1,6 +1,7 @@
 #include <cui/cui.h>
 #include <cui/cui_render.h>
 #include <stdio.h>
+#include <string.h>
 
 static int checks, failed;
 #define CHECK(condition) do { checks++; if (!(condition)) { failed++; \
@@ -253,6 +254,73 @@ static void test_cursor(cui_ctx *ui) {
     cui_set_platform(ui, NULL);
 }
 
+/* IME document mirror from the core side: cui_input_replace / cui_input_selection apply to
+ * the focused field on the next frame, and set_edit_doc receives a document copy per frame. */
+static char ime_doc[256];
+static int ime_sel_a, ime_sel_b, ime_calls;
+static bool ime_password;
+static const char *ime_last;
+static void ime_set_doc(void *user, const char *utf8, int start_cp, int end_cp, bool password, const void *edit) {
+    (void)user; (void)edit;
+    ime_last = utf8;
+    if (utf8) { snprintf(ime_doc, sizeof ime_doc, "%s", utf8); ime_sel_a = start_cp; ime_sel_b = end_cp; }
+    ime_password = password;
+    ime_calls++;
+}
+
+static void test_ime_mirror(cui_ctx *ui) {
+    static const cui_platform_iface pi = { .set_edit_doc = ime_set_doc };
+    cui_set_platform(ui, &pi);
+    char buf[64] = "hel lo";
+    cui_begin_frame(ui, 0);
+    cui_input_ex(ui, "field", buf, sizeof buf, NULL);
+    cui_end_frame(ui);
+    cui_rect field = cui_get_rect(ui, cui_make_id(ui, "field"));
+    CHECK(field.w > 10);
+    cui_input_mouse_move(ui, field.x + 10, field.y + field.h / 2);
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "field", buf, sizeof buf, NULL); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "field", buf, sizeof buf, NULL); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "field", buf, sizeof buf, NULL); cui_end_frame(ui);
+    CHECK(cui_wants_keyboard(ui));
+    CHECK(ime_calls >= 2 && ime_last && !strcmp(ime_doc, "hel lo"));
+
+    /* the IME rewrote the document through sync() (delete 6 cps at 0, insert "hello") */
+    cui_input_replace(ui, 0, 6, "hello");
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "field", buf, sizeof buf, NULL); cui_end_frame(ui);
+    CHECK(!strcmp(buf, "hello"));
+
+    /* caret report: select code points 2..5 (a caret report uses start == end) */
+    cui_input_selection(ui, 2, 5);
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "field", buf, sizeof buf, NULL); cui_end_frame(ui);
+    CHECK(ime_sel_a == 2 && ime_sel_b == 5 && !strcmp(ime_doc, "hello"));
+
+    /* with nothing pending the document keeps mirroring */
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "field", buf, sizeof buf, NULL); cui_end_frame(ui);
+    CHECK(ime_last && !strcmp(ime_doc, "hello"));
+    CHECK(!ime_password);
+
+    /* a password field mirrors a same-length placeholder: real characters
+     * never reach the IME, offsets stay in step */
+    char pw[64] = "";
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "pw", pw, sizeof pw, &(cui_input_opts){ .password = true }); cui_end_frame(ui);
+    cui_rect pwr = cui_get_rect(ui, cui_make_id(ui, "pw"));
+    cui_input_mouse_move(ui, pwr.x + 10, pwr.y + pwr.h / 2);
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "pw", pw, sizeof pw, &(cui_input_opts){ .password = true }); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "pw", pw, sizeof pw, &(cui_input_opts){ .password = true }); cui_end_frame(ui);
+    cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+    /* type three characters through the IME path */
+    cui_input_replace(ui, 0, 0, "abc");
+    cui_begin_frame(ui, 0); cui_input_ex(ui, "pw", pw, sizeof pw, &(cui_input_opts){ .password = true }); cui_end_frame(ui);
+    CHECK(!strcmp(pw, "abc"));
+    CHECK(ime_password);
+    CHECK(!strcmp(ime_doc, "\xe2\x80\xa2\xe2\x80\xa2\xe2\x80\xa2"));
+    CHECK(ime_sel_a == 3 && ime_sel_b == 3);
+    cui_set_platform(ui, NULL);
+}
+
 int main(void) {
     cui_sw_renderer *sw = cui_sw_create();
     cui_ctx *ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(sw) });
@@ -260,6 +328,7 @@ int main(void) {
     test_pointer_observer(ui);
     test_canvas_dispatch(ui);
     test_tab_then_input(ui);
+    test_ime_mirror(ui);
     test_cursor(ui);
     test_ctrl_tab_release(ui);
     test_modal_canvas_with_popovers(ui);

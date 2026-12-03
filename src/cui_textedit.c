@@ -36,6 +36,22 @@ static int cui__cp_count(const char *s, int len) {
     return n;
 }
 
+/* byte offset of the cp-th code point in s: track the byte offset of each
+ * complete code point separately from the code point count, so a position
+ * after a multibyte character returns the right offset instead of falling
+ * through to the byte-zero replacement; -1 when cp is not on a code point */
+static int cui__cp_to_byte(const char *s, int cp) {
+    int i = 0, seen = 0;
+    while (s[i]) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            if (seen == cp) return i;
+            seen++;
+        }
+        i++;
+    }
+    return seen == cp ? i : -1;
+}
+
 
 /** Width of the first off bytes of a line, measured as bullets when the text is masked. */
 static float cui__x_at(cui_ctx *ui, const cui__edit_paint *p, const char *line, int line_len, int off) {
@@ -587,7 +603,7 @@ static void cui__edit_follow_caret(cui__edit_frame *c, const cui__edit_result *r
 
 /** Report focus loss in the same frame so a second Escape can reach a dialog. */
 static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *e, char *buf, size_t cap,
-                                        bool multiline, bool password, bool read_only, cui_rect area,
+                                        bool multiline, bool password, bool read_only, bool pw_field, cui_rect area,
                                         cui_font font, float size, float line_h, cui_interact r) {
     cui__edit_result res;
     memset(&res, 0, sizeof res);
@@ -627,6 +643,55 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
 #endif
     c.prim = (mods & CUI_MOD_PRIMARY) != 0;
 
+    /* pending IME edits from the platform layer, applied before anything else this frame */
+    if (ui->ime.replace.set && !read_only) {
+        char tmp[256];
+        int n = (int)strlen(ui->ime.text);
+        if (n > (int)sizeof tmp - 1) n = (int)sizeof tmp - 1;
+        memcpy(tmp, ui->ime.text, (size_t)n); tmp[n] = 0;
+        /* convert against the LIVE document, not a mirror-sized scan limit: a
+         * failed or invalid conversion rejects the edit instead of collapsing
+         * the range to byte zero and inserting at the top */
+        int a = cui__cp_to_byte(c.buf, ui->ime.replace.start);
+        int b = cui__cp_to_byte(c.buf, ui->ime.replace.start + ui->ime.replace.del);
+        if (a < 0 || b < 0 || a > b || b > c.len) {
+            /* rejected before any undo record: redo history survives a
+             * desynced replacement */
+            ui->ime.replace.set = false;
+        } else {
+        cui__undo_push_kind(ui, c.e, c.buf, 1);
+        cui__delete_range(c.buf, &c.len, a, b);
+        cui__insert(c.buf, &c.len, c.cap, a, tmp, n, c.multiline);
+        /* the buffer changed length: wrap the lines again BEFORE move keys run,
+         * so up/down/home/end use line boundaries of the updated buffer */
+        if (c.multiline) c.nlines = cui__edit_lines(ui, c.font, c.size, c.buf, c.len, c.area.w, c.password, &c.lines);
+        /* the delta carries the resulting selection (Flutter setEditingState shape):
+         * base/extent override the caret-after-insert default */
+        int end_cp = ui->ime.replace.end_sel >= 0 ? ui->ime.replace.end_sel
+                     : ui->ime.replace.start + cui__cp_count(tmp, n);
+        int ext_cp = ui->ime.replace.end_sel2 >= 0 ? ui->ime.replace.end_sel2 : end_cp;
+        int eb = cui__cp_to_byte(c.buf, CUI_MAX(end_cp, ext_cp));
+        int ab = cui__cp_to_byte(c.buf, CUI_MIN(end_cp, ext_cp));
+        if (eb < 0) eb = c.len;
+        if (ab < 0) ab = eb;
+        c.e->cursor = eb;
+        c.e->anchor = ab;
+        c.edited = true;
+        /* the delta carries the resulting caret: a selection report the IME
+         * queued before this replacement is stale against it */
+        ui->ime.select.set = false;
+        }
+    }
+    if (ui->ime.select.set) {
+        int a = cui__cp_to_byte(c.buf, ui->ime.select.start);
+        int b = ui->ime.select.end < 0 ? a : cui__cp_to_byte(c.buf, ui->ime.select.end);
+        if (a >= 0 && b >= 0) {
+            c.e->cursor = b;
+            c.e->anchor = a;
+            c.moved = true;
+        }
+    }
+
     cui__edit_move_keys(&c);
     cui__edit_clipboard(&c);
     if (!read_only) cui__edit_typing(&c, &res);
@@ -645,6 +710,52 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
     if (c.edited || c.moved) ui->caret_time = ui->time;
     if (c.edited) e->last_cursor = e->cursor;
     if ((c.edited || c.moved) && !c.vertical) e->preferred_x = -1;
+
+    /* publish this frame's document copy for the platform's set_edit_doc hook (message
+     * out: the platform reads a copy under its mutex, never the live buffer); a field
+     * that lost focus this frame (Escape) publishes nothing so the hook can send the
+     * no-target NULL notification. The WHOLE document is mirrored (Flutter's
+     * setEditingState): all IME offsets then share one coordinate space with the buffer
+     * and no window translation exists. A password field mirrors a same-length PLACEHOLDER
+     * document (one bullet per code point): the IME's offsets stay in step with the real
+     * buffer, so editing works, while the characters typed never reach the IME. */
+    if (res.focused && ui->platform.set_edit_doc) {
+        int cp_cursor = cui__cp_count(buf, e->cursor);
+        int cp_anchor = cui__cp_count(buf, e->anchor);
+        ui->ime.doc_start_cp = CUI_MIN(cp_cursor, cp_anchor);
+        ui->ime.doc_end_cp = CUI_MAX(cp_cursor, cp_anchor);
+        int doc_n;
+        if (pw_field) {
+            /* same-length placeholder: one bullet (3 UTF-8 bytes) per code point,
+             * so IME offsets stay in step with the real buffer while the
+             * characters typed never reach the IME */
+            doc_n = 3 * CUI_MAX(cp_cursor, cp_anchor) + 1;
+            if (doc_n > ui->ime.doc_cap) {
+                int cap = ui->ime.doc_cap ? ui->ime.doc_cap : 256;
+                while (cap < doc_n) cap *= 2;
+                char *grown = cui__realloc(ui, ui->ime.doc, (size_t)cap);
+                if (grown) { ui->ime.doc = grown; ui->ime.doc_cap = cap; }
+            }
+            if (ui->ime.doc_cap >= doc_n) {
+                for (int i = 0; i < doc_n - 1; i++) ui->ime.doc[i] = "\xe2\x80\xa2"[i % 3];
+                ui->ime.doc[doc_n - 1] = 0;
+                ui->ime.doc_valid = true;
+            }
+        } else {
+            doc_n = (int)strlen(buf) + 1;
+            if (doc_n > ui->ime.doc_cap) {
+                int cap = ui->ime.doc_cap ? ui->ime.doc_cap : 256;
+                while (cap < doc_n) cap *= 2;
+                char *grown = cui__realloc(ui, ui->ime.doc, (size_t)cap);
+                if (grown) { ui->ime.doc = grown; ui->ime.doc_cap = cap; }
+            }
+            if (ui->ime.doc_cap >= doc_n) {
+                memcpy(ui->ime.doc, buf, (size_t)doc_n);
+                ui->ime.doc_valid = true;
+            }
+        }
+        ui->ime.doc_password = pw_field;
+    }
 
     cui__edit_follow_caret(&c, &res);
     return res;
@@ -701,7 +812,7 @@ int cui__text_field(cui_ctx *ui, cui_id id, char *buf, size_t cap, const cui_inp
     float line_h = size * (size > 18 ? 1.3f : 1.5f);
     cui_rect area = cui__prev_rect(ui, area_id);
     bool password = o->password && !e->show_password;
-    cui__edit_result er = cui__edit_logic(ui, id, e, buf, cap, multiline, password, o->read_only || disabled, area,
+    cui__edit_result er = cui__edit_logic(ui, id, e, buf, cap, multiline, password, o->read_only || disabled, o->password, area,
                                           font, size, line_h, rf);
     float wheel = multiline && !disabled && area.h > 0 ? cui__take_vertical_wheel(ui, area_id) : 0;
     if (wheel != 0) {

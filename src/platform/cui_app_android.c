@@ -8,12 +8,14 @@
 
 #include <android/native_activity.h>
 #include <android/keycodes.h>
-#include <android/log.h>
 #include <android_native_app_glue.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <jni.h>
+#include <android/log.h>
+#include <pthread.h>
 #include <time.h>
+#include <stdlib.h>
 
 typedef struct android_app android_app;
 
@@ -29,6 +31,8 @@ typedef struct {
     bool has_pointer;
     int tracked_id;        /* motion pointer id that owns the mouse (-1 none) */
     bool vsync;            /* swap interval to reapply when the surface is recreated */
+    bool kb_shown;         /* soft keyboard requested for the current editing session */
+    int ges_w, ges_h;      /* window size when the current gesture went down */
 } cui__android;
 
 static cui__android *cui__a(cui_app *app) { return app->plat; }
@@ -99,6 +103,811 @@ bool cui__plat_file_dialog(cui_app *app, const cui_file_dialog_opts *o, char *ou
     return false;
 }
 
+/* ---- clipboard: ClipboardManager over JNI ---- */
+
+static char *cui__android_clip_buf;   /* get_clipboard result, freed on next read */
+
+/* standard UTF-8 -> UTF-16 (surrogate pairs for supplementary code points);
+ * returns the number of jchar units written, or -1 if buf is too small. Used by
+ * nativeGetDocument, which must NewString (not NewStringUTF) so emoji and other
+ * supplementary characters survive. */
+static ssize_t cui__android_utf8_to_utf16(const char *s, jchar *buf, ssize_t cap) {
+    const unsigned char *p = (const unsigned char *)s;
+    ssize_t n = 0;
+    while (*p) {
+        unsigned int c;
+        if (p[0] < 0x80) { c = p[0]; p += 1; }
+        else if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            c = ((p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+            if (c < 0x80) goto malformed;   /* overlong */
+            p += 2;
+        }
+        else if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            c = ((p[0] & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            if (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF)) goto malformed;   /* overlong or surrogate */
+            p += 3;
+        }
+        else if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            c = ((p[0] & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            if (c < 0x10000 || c > 0x10FFFF) goto malformed;   /* overlong or out of range */
+            p += 4;
+        }
+        else {
+malformed:
+            c = 0xFFFD; p += 1;   /* malformed: one byte, U+FFFD, keep scanning */
+        }
+        if (n + 2 > cap) return -1;
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            buf[n++] = (jchar)(0xD800 + (c >> 10));
+            buf[n++] = (jchar)(0xDC00 + (c & 0x3FF));
+        } else buf[n++] = (jchar)c;
+    }
+    return n;
+}
+
+/* UTF-16 -> standard UTF-8 (handles surrogate pairs), like nativeCommitText */
+static char *cui__android_utf16_to_utf8(JNIEnv *env, jstring js) {
+    jsize len = (*env)->GetStringLength(env, js);
+    const jchar *u16 = (*env)->GetStringChars(env, js, NULL);
+    if (!u16) return NULL;
+    char *utf8 = malloc((size_t)len * 4 + 1);
+    if (utf8) {
+        int n = 0;
+        for (jsize i = 0; i < len; ) {
+            unsigned int c = u16[i++];
+            if (c >= 0xD800 && c <= 0xDBFF && i < len && u16[i] >= 0xDC00 && u16[i] <= 0xDFFF)
+                c = 0x10000 + ((c - 0xD800) << 10) + (u16[i++] - 0xDC00);
+            else if (c >= 0xD800 && c <= 0xDFFF)
+                continue; /* lone surrogate: skip */
+            if (c < 0x80) utf8[n++] = (char)c;
+            else if (c < 0x800) { utf8[n++] = (char)(0xC0 | (c >> 6)); utf8[n++] = (char)(0x80 | (c & 0x3F)); }
+            else if (c < 0x10000) { utf8[n++] = (char)(0xE0 | (c >> 12)); utf8[n++] = (char)(0x80 | ((c >> 6) & 0x3F)); utf8[n++] = (char)(0x80 | (c & 0x3F)); }
+            else { utf8[n++] = (char)(0xF0 | (c >> 18)); utf8[n++] = (char)(0x80 | ((c >> 12) & 0x3F)); utf8[n++] = (char)(0x80 | ((c >> 6) & 0x3F)); utf8[n++] = (char)(0x80 | (c & 0x3F)); }
+        }
+        utf8[n] = 0;
+    }
+    (*env)->ReleaseStringChars(env, js, u16);
+    return utf8;
+}
+
+/* next code point from a NUL-terminated UTF-8 string; advances *pp past it.
+ * A malformed lead byte, a truncated sequence, or a missing/invalid
+ * continuation byte yields U+FFFD and consumes exactly one byte, so the
+ * scan always stops at the NUL. Overlong encodings, surrogates and values
+ * beyond U+10FFFF are rejected too, consuming the whole sequence. */
+static unsigned int cui__android_utf8_next(const char **pp) {
+    static const unsigned int minv[] = {0, 0x80, 0x800, 0x10000};
+    const unsigned char *p = (const unsigned char *)*pp;
+    unsigned int b = *p++;
+    unsigned int c;
+    int len;
+    if (b < 0x80) { *pp = (const char *)p; return b; }
+    if ((b & 0xE0) == 0xC0) { c = b & 0x1F; len = 1; }
+    else if ((b & 0xF0) == 0xE0) { c = b & 0x0F; len = 2; }
+    else if ((b & 0xF8) == 0xF0) { c = b & 0x07; len = 3; }
+    else { *pp = (const char *)p; return 0xFFFD; }
+    for (int i = 0; i < len; i++) {
+        if (p[i] == 0 || (p[i] & 0xC0) != 0x80) { *pp = (const char *)p; return 0xFFFD; }
+        c = (c << 6) | (p[i] & 0x3F);
+    }
+    *pp = (const char *)p + len;
+    if (c < minv[len] || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return 0xFFFD;
+    return c;
+}
+
+static void cui__android_set_clipboard(void *user, const char *utf8) {
+    (void)user;
+    android_app *act = cui__android_activity;
+    if (!act || !utf8) return;
+    JNIEnv *env = cui__android_jni(act);
+    if (!env) return;
+    /* NewStringUTF expects modified UTF-8 and mangles supplementary code
+     * points; NewString takes UTF-16, so count then convert. Decode is
+     * strict about continuation bytes and never steps past the NUL: a
+     * truncated sequence or a stray byte 0x80-0xBF becomes one replacement
+     * character, matching the lone-surrogate care of the JNI text path. */
+    size_t nchars = 0;
+    for (const char *p = utf8; *p; )
+        nchars += cui__android_utf8_next(&p) >= 0x10000 ? 2 : 1;
+    jchar *u16 = malloc((nchars + 1) * sizeof *u16);
+    if (!u16) return;
+    size_t w = 0;
+    for (const char *p = utf8; *p; ) {
+        unsigned int c = cui__android_utf8_next(&p);
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            u16[w++] = (jchar)(0xD800 + (c >> 10));
+            u16[w++] = (jchar)(0xDC00 + (c & 0x3FF));
+        } else {
+            u16[w++] = (jchar)c;
+        }
+    }
+    jstring jtext = (*env)->NewString(env, u16, (jsize)w);
+    free(u16);
+    if (!jtext || (*env)->ExceptionCheck(env)) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return; }
+    jclass ctx_cls = (*env)->GetObjectClass(env, act->activity->clazz);
+    /* CLIPBOARD_SERVICE lives on android/content/Context: the field must be read
+     * through THAT class — CheckJNI aborts with "static jfieldID not valid for
+     * class CuiActivity" when the inherited field is used via the subclass */
+    jclass context_cls = (*env)->FindClass(env, "android/content/Context");
+    jfieldID svc_field = context_cls ? (*env)->GetStaticFieldID(env, context_cls, "CLIPBOARD_SERVICE",
+        "Ljava/lang/String;") : NULL;
+    jstring svc = svc_field ? (*env)->GetStaticObjectField(env, context_cls, svc_field) : NULL;
+    jmethodID get_sys = svc ? (*env)->GetMethodID(env, ctx_cls, "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    jobject cm = (svc && get_sys) ? (*env)->CallObjectMethod(env, act->activity->clazz, get_sys, svc) : NULL;
+    if (cm) {
+        jclass cm_cls = (*env)->GetObjectClass(env, cm);
+        jmethodID set = (*env)->GetMethodID(env, cm_cls, "setPrimaryClip",
+            "(Landroid/content/ClipData;)V");
+        jclass cd_cls = (*env)->FindClass(env, "android/content/ClipData");
+        jmethodID new_cd = cd_cls ? (*env)->GetStaticMethodID(env, cd_cls, "newPlainText",
+            "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;") : NULL;
+        if (set && new_cd) {
+            jobject cd = (*env)->CallStaticObjectMethod(env, cd_cls, new_cd, NULL, jtext);
+            if (cd && !(*env)->ExceptionCheck(env))
+                (*env)->CallVoidMethod(env, cm, set, cd);
+            if (cd) (*env)->DeleteLocalRef(env, cd);
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (cd_cls) (*env)->DeleteLocalRef(env, cd_cls);
+        (*env)->DeleteLocalRef(env, cm_cls);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, ctx_cls);
+    if (context_cls) (*env)->DeleteLocalRef(env, context_cls);
+    if (svc) (*env)->DeleteLocalRef(env, svc);
+    if (cm) (*env)->DeleteLocalRef(env, cm);
+    (*env)->DeleteLocalRef(env, jtext);
+}
+
+static const char *cui__android_get_clipboard(void *user) {
+    (void)user;
+    android_app *act = cui__android_activity;
+    if (!act) return "";
+    JNIEnv *env = cui__android_jni(act);
+    if (!env) return "";
+    /* PushPopLocalFrame discards every local ref created inside with one pop,
+     * so no class/method/string leaks accumulate per clipboard read */
+    if ((*env)->PushLocalFrame(env, 16) != 0) return "";
+    jclass ctx_cls = (*env)->GetObjectClass(env, act->activity->clazz);
+    /* CLIPBOARD_SERVICE lives on android/content/Context: the field must be read
+     * through THAT class — CheckJNI aborts with "static jfieldID not valid for
+     * class CuiActivity" when the inherited field is used via the subclass */
+    jclass context_cls = (*env)->FindClass(env, "android/content/Context");
+    jfieldID svc_field = context_cls ? (*env)->GetStaticFieldID(env, context_cls, "CLIPBOARD_SERVICE",
+        "Ljava/lang/String;") : NULL;
+    jstring svc = svc_field ? (*env)->GetStaticObjectField(env, context_cls, svc_field) : NULL;
+    jmethodID get_sys = svc ? (*env)->GetMethodID(env, ctx_cls, "getSystemService",
+        "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    jobject cm = (svc && get_sys) ? (*env)->CallObjectMethod(env, act->activity->clazz, get_sys, svc) : NULL;
+    char *result = NULL;
+    if (cm) {
+        jclass cm_cls = (*env)->GetObjectClass(env, cm);
+        jmethodID get_primary = (*env)->GetMethodID(env, cm_cls, "getPrimaryClip",
+            "()Landroid/content/ClipData;");
+        jobject cd = get_primary ? (*env)->CallObjectMethod(env, cm, get_primary) : NULL;
+        if (cd) {
+            jmethodID item_at = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, cd),
+                "getItemAt", "(I)Landroid/content/ClipData$Item;");
+            jmethodID count = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, cd), "getItemCount", "()I");
+            jint n = count ? (*env)->CallIntMethod(env, cd, count) : 0;
+            jobject item = (item_at && n > 0) ? (*env)->CallObjectMethod(env, cd, item_at, (jint)0) : NULL;
+            if (item) {
+                jmethodID get_text = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, item),
+                    "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;");
+                jobject text = get_text ? (*env)->CallObjectMethod(env, item, get_text,
+                    act->activity->clazz) : NULL;
+                if (text) {
+                    jmethodID to_str = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, text),
+                        "toString", "()Ljava/lang/String;");
+                    jstring jstr = to_str ? (*env)->CallObjectMethod(env, text, to_str) : NULL;
+                    if (jstr && !(*env)->ExceptionCheck(env)) {
+                        /* GetStringUTFChars is modified UTF-8 (emoji become
+                         * 6-byte surrogate encodings); read UTF-16 and convert
+                         * to standard UTF-8. Heap-allocated, no 64 KiB cap —
+                         * cui cores at 8 MiB on its own. */
+                        result = cui__android_utf16_to_utf8(env, jstr);
+                    }
+                }
+            }
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    free(cui__android_clip_buf);
+    cui__android_clip_buf = result;
+    return result ? result : "";
+}
+
+/* ---- soft keyboard ---- */
+
+static cui_key cui__android_key(int32_t code); /* defined below; used by the textq drain */
+static int cui__android_mods(int32_t meta);    /* defined below; used by the textq drain */
+static void cui__android_window_origin(struct android_app *act); /* defined below; cmd handler */
+
+/* ---- IME document mirror (message passing only) ----
+ * The core hands the focused field's document here once per frame through the
+ * set_edit_doc hook (glue thread); the mutex-guarded snapshot below is the ONLY copy that
+ * crosses threads. The UI thread's JNI (nativeGetDocument) reads a copy under the lock and
+ * Java-side selection reports push a "\x07<start_cp>,<end_cp>" tag item into the textq; no
+ * JNI path ever dereferences ui->edit or its buffer. */
+static struct {
+    pthread_mutex_t lock;
+    char *doc;      /* growable: the whole document, no 8192 window */
+    int cap;
+    int start_cp, end_cp;
+    bool valid;
+    bool changed;   /* set by every publish; consumed by cui__android_push_editing_state */
+    bool password;  /* the snapshot is a placeholder mirror of a password field */
+    int gen;        /* bumped by every publish: identifies one snapshot */
+    int applied_seq; /* highest IME delta (\x05 seq) applied; returned in the snapshot */
+    const void *edit; /* which edit published the snapshot: detects a field change */
+} cui__android_doc = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0, false, false, false, 0, 0, NULL };
+
+static void cui__android_doc_publish(void *user, const char *utf8, int start_cp, int end_cp, bool password, const void *edit) {
+    (void)user;
+    (void)user;
+    bool valid = utf8 != NULL;
+    pthread_mutex_lock(&cui__android_doc.lock);
+    bool differs = valid != cui__android_doc.valid
+        || password != cui__android_doc.password
+        || start_cp != cui__android_doc.start_cp || end_cp != cui__android_doc.end_cp
+        || (valid && strcmp(utf8, cui__android_doc.doc) != 0);
+    if (valid) {
+        size_t n = strlen(utf8) + 1;
+        if (n > (size_t)cui__android_doc.cap) {
+            int cap = cui__android_doc.cap ? cui__android_doc.cap : 256;
+            while ((size_t)cap < n) cap *= 2;
+            char *grown = realloc(cui__android_doc.doc, (size_t)cap);
+            if (grown) { cui__android_doc.doc = grown; cui__android_doc.cap = cap; }
+        }
+        if ((size_t)cui__android_doc.cap >= n) {
+            memcpy(cui__android_doc.doc, utf8, n);
+            cui__android_doc.start_cp = start_cp;
+            cui__android_doc.end_cp = end_cp;
+            cui__android_doc.valid = true;
+        }
+    } else {
+        if (cui__android_doc.doc) cui__android_doc.doc[0] = 0;
+        cui__android_doc.valid = false;
+    }
+    cui__android_doc.password = password;
+    if (differs) cui__android_doc.changed = true;
+    cui__android_doc.gen++;
+    bool field_changed = edit != cui__android_doc.edit;
+    cui__android_doc.edit = edit;
+    pthread_mutex_unlock(&cui__android_doc.lock);
+    /* a different field took focus with the keyboard up: finish the composition and
+     * restart the IME so the old field's composing text and offsets cannot reach it */
+    if (field_changed) cui__android_show_kb_reset(cui__android_activity);
+}
+
+/* the core reports the focused edit's caret rect each frame (view-local px); the
+ * Java side turns it into CursorAnchorInfo for the IME's magnifier and preview.
+ * The method ID is cached: this runs every frame and a per-frame lookup costs a
+ * string search in the JVM's method table */
+static void cui__android_text_rect_hook(void *user, cui_rect caret) {
+    static jmethodID setCaretRect;   /* stable for the process: one class loader */
+    cui_app *app = user;
+    cui__android *a = cui__a(app);
+    JNIEnv *env = cui__android_jni(a->act);
+    if (!env) return;
+    (*env)->PushLocalFrame(env, 8);
+    jclass cls = (*env)->GetObjectClass(env, a->act->activity->clazz);
+    jmethodID m = setCaretRect;
+    if (!m) {
+        m = cls ? (*env)->GetMethodID(env, cls, "setCaretRect", "(FFFF)V") : NULL;
+        if (m) setCaretRect = m;
+    }
+    if (m && !(*env)->ExceptionCheck(env))
+        /* the core reports UI points; CursorAnchorInfo is in window px (the Java
+         * view covers the window, so view-local == window px) */
+        (*env)->CallVoidMethod(env, a->act->activity->clazz, m,
+                               (jfloat)(caret.x * a->scale), (jfloat)(caret.y * a->scale),
+                               (jfloat)(caret.w * a->scale), (jfloat)(caret.h * a->scale));
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+ /* After each frame's drain: when the mirror changed since what Java last saw, send the
+ * document + selection over ("setEditingState", Flutter's TextInput.setEditingState).
+ * CuiActivity suppresses the echo (it matches what it last forwarded), so the IME's
+ * composing span and suggestion strip stay in step with edits made native-side
+ * (arrows, taps, a paste by a hardware shortcut). Fire-and-forget; no JNI reads ui. */
+static void cui__android_push_editing_state(struct android_app *act) {
+    pthread_mutex_lock(&cui__android_doc.lock);
+    bool changed = cui__android_doc.changed;
+    cui__android_doc.changed = false;
+    bool valid = cui__android_doc.valid;
+    int sc = cui__android_doc.start_cp, ec = cui__android_doc.end_cp;
+    int gen = cui__android_doc.gen;
+    int seq = cui__android_doc.applied_seq;
+    char *doc = valid && cui__android_doc.doc ? strdup(cui__android_doc.doc) : NULL;
+    pthread_mutex_unlock(&cui__android_doc.lock);
+    if (!changed || !valid || !doc) return;
+    JNIEnv *env = cui__android_jni(act);
+    if (!env) { free(doc); return; }
+    /* NewString (not NewStringUTF): the doc is standard UTF-8, and NewStringUTF
+     * expects modified UTF-8 — supplementary characters (emoji) get corrupted,
+     * and the echo then disagrees with the Editable forever after */
+    jsize u16len = 0;
+    jchar *u16 = NULL;
+    {
+        size_t cap = strlen(doc) + 1;
+        u16 = malloc(cap * 2 * sizeof *u16);
+        if (u16) u16len = (jsize)cui__android_utf8_to_utf16(doc, u16, (ssize_t)(cap * 2));
+        if (u16len < 0) { free(u16); u16 = NULL; }
+    }
+    free(doc);
+    if (!u16) return;
+    /* a newer publish arrived while this snapshot was converted: drop it, so
+     * an older document can never overwrite text the IME accepted since */
+    pthread_mutex_lock(&cui__android_doc.lock);
+    bool stale = cui__android_doc.gen != gen;
+    pthread_mutex_unlock(&cui__android_doc.lock);
+    if (stale) { free(u16); return; }
+    jstring js = (*env)->NewString(env, u16, u16len);
+    free(u16);
+    if (!js) return;
+    jclass cls = (*env)->GetObjectClass(env, act->activity->clazz);
+    jmethodID m = cls ? (*env)->GetMethodID(env, cls, "setEditingState", "(Ljava/lang/String;III)V") : NULL;
+    if (m && !(*env)->ExceptionCheck(env))
+        (*env)->CallVoidMethod(env, act->activity->clazz, m, js, (jint)sc, (jint)ec, (jint)seq);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, js);
+}
+
+/* commitText (swipe typing, accents, emoji) never reaches the NativeActivity
+ * input queue and the C API cannot read the characters, so CuiActivity
+ * forwards it over JNI from the UI thread; cui__plat_wait drains it on the
+ * glue thread each frame. A committed string is prefixed with '\x01' so a
+ * text whose first byte is a tag byte ("\u00043" pasted from the IME) cannot
+ * be mistaken for a command; command items start '\x02', '\x03', '\x05', '\x07'. */
+static struct {
+    pthread_mutex_t lock;
+    char **items;
+    int head, tail, cap;   /* ring of `cap` slots; cap-1 in use */
+} cui__android_textq = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0 };
+
+/* grows the ring instead of dropping items: a lost deletion or a lost
+ * composition rewrite desyncs the screen from the IME with no recovery */
+static bool cui__android_textq_push(const char *utf8) {
+    bool ok = false;
+    pthread_mutex_lock(&cui__android_textq.lock);
+    int cap = cui__android_textq.cap;
+    int used = cap ? (cui__android_textq.tail - cui__android_textq.head + cap) % cap : 0;
+    if (used == cap - 1 || cap == 0) {
+        int newcap = cap ? cap * 2 : 16;
+        /* separate allocation: the wrapped ring must be copied in logical
+         * order, which realloc cannot do in place */
+        char **grown = malloc((size_t)newcap * sizeof *grown);
+        if (grown) {
+            for (int i = 0; i < used; i++)
+                grown[i] = cui__android_textq.items[(cui__android_textq.head + i) % cap];
+            free(cui__android_textq.items);
+            cui__android_textq.items = grown;
+            cui__android_textq.head = 0;
+            cui__android_textq.tail = used;
+            cui__android_textq.cap = newcap;
+            cap = newcap;
+        }
+    }
+    if (used < cap - 1) {
+        char *dup = strdup(utf8);
+        if (dup) {
+            cui__android_textq.items[cui__android_textq.tail] = dup;
+            cui__android_textq.tail = (cui__android_textq.tail + 1) % cui__android_textq.cap;
+            ok = true;
+        }
+    }
+    pthread_mutex_unlock(&cui__android_textq.lock);
+    /* JNI pushes arrive on the UI thread and do not wake the glue thread's
+     * ALooper; without this the text sits in the queue until the next poll
+     * timeout (cursor blink), visibly delaying it */
+    if (cui__android_activity && cui__android_activity->looper)
+        ALooper_wake(cui__android_activity->looper);
+    return ok;
+}
+
+/* a replacement chunk's remainder must stay ahead of events queued after the
+ * original item until the whole replacement is consumed, so it goes to the
+ * FRONT of the queue: the new head is the wrapped slot just before the current
+ * one (a full or zero-capacity ring grows first, keeping the queued items
+ * intact and in order). Takes ownership: on success the pointer is stored, on
+ * failure it is freed. */
+static void cui__android_textq_push_front(char *item) {
+    bool ok = false;
+    pthread_mutex_lock(&cui__android_textq.lock);
+    int cap = cui__android_textq.cap;
+    int used = cap ? (cui__android_textq.tail - cui__android_textq.head + cap) % cap : 0;
+    if (used == cap - 1 || cap == 0) {
+        int newcap = cap ? cap * 2 : 16;
+        /* separate allocation: the wrapped ring must be copied in logical
+         * order, which realloc cannot do in place */
+        char **grown = malloc((size_t)newcap * sizeof *grown);
+        if (grown) {
+            for (int i = 0; i < used; i++)
+                grown[i] = cui__android_textq.items[(cui__android_textq.head + i) % cap];
+            free(cui__android_textq.items);
+            cui__android_textq.items = grown;
+            cui__android_textq.head = 0;
+            cui__android_textq.tail = used;
+            cui__android_textq.cap = newcap;
+            cap = newcap;
+        }
+    }
+    if (used < cap - 1) {
+        cui__android_textq.head = (cui__android_textq.head + cap - 1) % cap;
+        cui__android_textq.items[cui__android_textq.head] = item;
+        ok = true;
+    }
+    pthread_mutex_unlock(&cui__android_textq.lock);
+    if (ok && cui__android_activity && cui__android_activity->looper)
+        ALooper_wake(cui__android_activity->looper);
+    else if (!ok)
+        free(item);
+}
+
+/* whether any queued item starts with the tag byte; the wait path defers the
+ * document push while a selection report (\x07) waits to move the caret */
+static bool cui__android_textq_has_tag(char tag) {
+    bool found = false;
+    pthread_mutex_lock(&cui__android_textq.lock);
+    int cap = cui__android_textq.cap;
+    for (int i = cui__android_textq.head; cap && i != cui__android_textq.tail; i = (i + 1) % cap) {
+        char *it = cui__android_textq.items[i];
+        if (it && *it == tag) { found = true; break; }
+    }
+    pthread_mutex_unlock(&cui__android_textq.lock);
+    return found;
+}
+
+/* a commit or forward-delete larger than what the core accepts per frame
+ * (256-byte text buffer, 255-per-key kpressed cap) is fed in bounded chunks,
+ * one per frame; the remainder stays here, ahead of any later queued events,
+ * so order is preserved and nothing is dropped */
+static char *cui__android_pending_text;   /* oldest unaccepted commit tail */
+static size_t cui__android_pending_off;
+
+/* largest prefix of s[..max] that ends on a UTF-8 character boundary */
+static size_t cui__android_text_chunk(const char *s, size_t n, size_t max) {
+    if (n <= max) return n;
+    size_t cut = max;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--;
+    return cut;
+}
+
+static void cui__android_textq_drain(cui_app *app) {
+    for (;;) {
+        pthread_mutex_lock(&cui__android_textq.lock);
+        /* occupancy, not a null sentinel: a slot can only be empty because
+         * the drain nulled it, which head!=tail already excludes */
+        if (cui__android_textq.head == cui__android_textq.tail) {
+            pthread_mutex_unlock(&cui__android_textq.lock);
+            return;
+        }
+        char *item = cui__android_textq.items[cui__android_textq.head];
+        cui__android_textq.items[cui__android_textq.head] = NULL;
+        cui__android_textq.head = (cui__android_textq.head + 1) % cui__android_textq.cap;
+        pthread_mutex_unlock(&cui__android_textq.lock);
+        /* deferred commit tail: one bounded chunk per frame, before the
+         * queued events that arrived after it */
+        if (cui__android_pending_text) {
+            size_t len = strlen(cui__android_pending_text);
+            size_t chunk = cui__android_text_chunk(cui__android_pending_text + cui__android_pending_off,
+                len - cui__android_pending_off, 200);
+            cui__android_pending_text[cui__android_pending_off + chunk] = 0;
+            cui_input_text(app->ui, cui__android_pending_text + cui__android_pending_off);
+            cui__android_pending_off += chunk;
+            if (cui__android_pending_off >= len) {
+                free(cui__android_pending_text);
+                cui__android_pending_text = NULL;
+                cui__android_pending_off = 0;
+            }
+            cui__android_textq_push_front(item);
+            return;
+        }
+        if (*item == '\x02') {
+            /* the Java side replaced its composing span: delete the chars it
+             * had us type for the old one */
+            int n = atoi(item + 1);
+            for (int i = 0; i < n; i++) {
+                cui_input_key(app->ui, CUI_KEY_BACKSPACE, true, 0);
+                cui_input_key(app->ui, CUI_KEY_BACKSPACE, false, 0);
+            }
+        } else if (*item == '\x03') {
+            /* soft-keyboard key event (arrows, enter, non-text keys)
+             * forwarded from CuiActivity.sendKeyEvent — these never reach
+             * the native input queue. Normalization matches the hardware
+             * key path: IME toolbar actions map onto Ctrl shortcuts. */
+            int code = atoi(item + 1);
+            int meta = 0;
+            char *comma = strchr(item + 1, ',');
+            if (comma) meta = atoi(comma + 1);
+            switch (code) {
+            case AKEYCODE_PASTE:    code = AKEYCODE_V; meta |= AMETA_CTRL_ON; break;
+            case AKEYCODE_COPY:     code = AKEYCODE_C; meta |= AMETA_CTRL_ON; break;
+            case AKEYCODE_CUT:      code = AKEYCODE_X; meta |= AMETA_CTRL_ON; break;
+            default: break;
+            }
+            cui_key k = cui__android_key(code);
+            if (k != CUI_KEY_NONE) {
+                int mods = cui__android_mods(meta);
+                cui_input_key(app->ui, k, true, mods);
+                cui_input_key(app->ui, k, false, mods);
+            }
+        } else if (*item == '\x05') {
+            /* explicit-range delta from CuiActivity.sync(), Flutter setEditingState
+             * shape: "<seq>,<start_cp>,<del_cp>:<base_cp>,<extent_cp>\t<utf8 insert>" —
+             * seq is the IME-side delta number: applying it records it in the doc
+             * snapshot, so Java can drop snapshots that predate its newest delta.
+             * Replace the range and place the resulting caret in ONE atomic edit,
+             * so the caret is never set by a later stale selection report.
+             * The core holds ONE pending replacement (ui->ime.replace); a second
+             * submitted before the editor consumed the first would overwrite it,
+             * so leave this item queued for a later wait when one is still pending */
+            if (app->ui->ime.replace.set) {
+                cui__android_textq_push_front(item);
+                return;
+            }
+            char *tab = strchr(item + 1, '\t');
+            if (tab) {
+                *tab = 0;
+                char *colon = strchr(item + 1, ':');
+                char *seq_comma = strchr(item + 1, ',');
+                int delta_seq = seq_comma ? atoi(item + 1) : -1;
+                char *rest_parse = seq_comma ? seq_comma + 1 : item + 1;
+                char *comma = strchr(rest_parse, ',');
+                int start = atoi(rest_parse);
+                int del = comma ? atoi(comma + 1) : 0;
+                int sel_base = -1, sel_ext = -1;
+                if (colon) {
+                    int b = atoi(colon + 1);
+                    char *c2 = strchr(colon + 1, ',');
+                    int e = c2 ? atoi(c2 + 1) : b;
+                    sel_base = b;
+                    sel_ext = e;
+                }
+                const char *ins = tab + 1;
+                size_t ilen = strlen(ins);
+                /* the core applies a pending edit through a 256-byte buffer, so a
+                 * larger insert (paste, swipe-composed text) is chunked across
+                 * frames: the first chunk carries the delete, later chunks append
+                 * at the running caret; UTF-8 continuation bytes never split */
+                if (ilen > 200) {
+                    size_t cut = 200;
+                    while (cut > 0 && ((unsigned char)ins[cut] & 0xC0) == 0x80) cut--;
+                    int cps = 0;
+                    for (size_t i = 0; i < cut; i++)
+                        if (((unsigned char)ins[i] & 0xC0) != 0x80) cps++;
+                    char *first = malloc(cut + 80);
+                    if (first) {
+                        snprintf(first, cut + 80, "\x05%d,%d,%d:%d,%d\t%.*s",
+                                 delta_seq, start, del, start + cps, start + cps, (int)cut, ins);
+                        char *rest = malloc(ilen - cut + 96);
+                        if (rest) {
+                            /* only the LAST chunk applies the final selection: each
+                             * remainder keeps the requested sel_base/sel_ext so
+                             * repeated splits still end at the requested caret; the
+                             * temporary caret applies only to the chunk submitted
+                             * this frame */
+                            snprintf(rest, ilen - cut + 96, "\x05%d,%d,0:%d,%d\t%s",
+                                     delta_seq, start + cps, sel_base, sel_ext, ins + cut);
+                            /* the tail stays ahead of events queued after it until
+                             * the whole replacement is consumed: push it to the
+                             * FRONT of the queue */
+                            cui__android_textq_push_front(rest);
+                        }
+                        free(item);
+                        /* apply the FIRST chunk this frame by re-parsing the bounded
+                         * copy: ins points into the freed item */
+                        item = first;
+                        *strchr(item + 1, '\t') = 0;
+                        char *colon = strchr(item + 1, ':');
+                        char *seq_comma = strchr(item + 1, ',');
+                        char *comma = strchr(seq_comma + 1, ',');
+                        int start2 = atoi(seq_comma + 1);
+                        int del2 = comma ? atoi(comma + 1) : 0;
+                        int sb = -1, se = -1;
+                        if (colon) {
+                            sb = atoi(colon + 1);
+                            char *c2 = strchr(colon + 1, ',');
+                            se = c2 ? atoi(c2 + 1) : sb;
+                        }
+                        const char *first_ins = item + 1 + strlen(item + 1) + 1;
+                        if (sb < 0) cui_input_replace(app->ui, start2, del2, first_ins);
+                        else cui_input_replace_sel(app->ui, start2, del2, first_ins, sb, se);
+                        free(item);
+                        /* one pending replace is consumed this frame; the remainder
+                         * waits for a later frame */
+                        return;
+                    }
+                }
+                if (sel_base < 0) cui_input_replace(app->ui, start, del, ins);
+                else cui_input_replace_sel(app->ui, start, del, ins, sel_base, sel_ext);
+                if (delta_seq >= 0) {
+                    pthread_mutex_lock(&cui__android_doc.lock);
+                    if (delta_seq > cui__android_doc.applied_seq)
+                        cui__android_doc.applied_seq = delta_seq;
+                    pthread_mutex_unlock(&cui__android_doc.lock);
+                }
+            }
+        } else if (*item == '\x07') {
+            /* caret/selection report from the IME's setSelection override, applied
+             * to the focused edit inside the next frame; key events no longer push
+             * this (their delta carries the resulting caret above). Queue order keeps
+             * semantics: a report queued before a replacement is cleared by the core
+             * when it accepts the replacement; reports after it apply in order. */
+            {
+                int start = atoi(item + 1);
+                char *comma = strchr(item + 1, ',');
+                int end = comma ? atoi(comma + 1) : start;
+                cui_input_selection(app->ui, start, end);
+            }
+        } else if (*item == '\x01') {
+            /* committed text: strip the tag byte so a pasted or composed
+             * string starting with a command byte is typed verbatim.
+             * cui_input_text drops anything beyond the core's 256-byte
+             * per-frame buffer, so a larger commit is chunked across
+             * frames by the pending-text path above */
+            const char *text = item + 1;
+            size_t len = strlen(text);
+            if (len > 200) {
+                free(cui__android_pending_text);
+                cui__android_pending_text = strdup(text);
+                cui__android_pending_off = 0;
+                free(item);
+                continue;
+            }
+            cui_input_text(app->ui, text);
+        } else if (*item) {
+            /* legacy untranslated callers (native_app_glue synthesizers) */
+            cui_input_text(app->ui, item);
+        }
+        free(item);
+    }
+}
+
+/* JNI entry points for CuiActivity (org.cui.hello); default visibility so
+ * the JVM can look them up by name */
+__attribute__((visibility("default")))
+void Java_org_cui_hello_CuiActivity_nativeCommitText(JNIEnv *env, jobject thiz, jstring text) {
+    (void)thiz;
+    if (!text) return;
+    /* GetStringChars returns UTF-16; convert to standard UTF-8 ourselves —
+     * GetStringUTFChars would give modified UTF-8 with 6-byte surrogate
+     * encodings for emoji */
+    char *utf8 = cui__android_utf16_to_utf8(env, text);
+    if (utf8) {
+        /* prefix so committed text can never collide with a command tag */
+        size_t n = strlen(utf8);
+        char *tagged = malloc(n + 2);
+        if (tagged) {
+            tagged[0] = '\x01';
+            memcpy(tagged + 1, utf8, n + 1);
+            cui__android_textq_push(tagged);
+            free(tagged);
+        }
+        free(utf8);
+    }
+}
+
+/* the Java side replaced its composing span: delete the n codepoints it
+ * previously had us type (queued as a "\x02<n>" tag item) */
+__attribute__((visibility("default")))
+void Java_org_cui_hello_CuiActivity_nativeDeleteSpanCodepoints(JNIEnv *env, jobject thiz, jint n) {
+    (void)env; (void)thiz;
+    char tag[24];
+    snprintf(tag, sizeof tag, "\x02%d", (int)(n > 0 ? n : 0));
+    cui__android_textq_push(tag);
+}
+
+/* soft-keyboard key event (arrows, enter, non-text keys) from sendKeyEvent;
+ * queued as a "\x03<code>,<meta>" tag item */
+__attribute__((visibility("default")))
+void Java_org_cui_hello_CuiActivity_nativeKeyEvent(JNIEnv *env, jobject thiz, jint code, jint meta) {
+    (void)env; (void)thiz;
+    char tag[24];
+    snprintf(tag, sizeof tag, "\x03%d,%d", (int)code, (int)meta);
+    cui__android_textq_push(tag);
+}
+
+/* lock-read-a-copy of the document snapshot for seeding the IME's Editable; returns the
+ * document as a Java String (NULL when nothing is focused), sel[0]/sel[1] as code point
+ * offsets, sel[2] as the highest applied IME delta seq and sel[3] as the password flag
+ * (the document is a placeholder mirror). JNI entry, runs on the UI thread: nothing here
+ * touches ui. The UTF-8 snapshot is converted to UTF-16 and NewString'd: NewStringUTF
+ * expects modified UTF-8, where supplementary code points would be misread. */
+__attribute__((visibility("default")))
+jstring Java_org_cui_hello_CuiActivity_nativeGetDocument(JNIEnv *env, jobject thiz, jintArray sel) {
+    (void)thiz;
+    jstring js = NULL;
+    jint out[4] = { 0, 0, 0, 0 };
+    pthread_mutex_lock(&cui__android_doc.lock);
+    bool valid = cui__android_doc.valid;
+    if (valid) {
+        const char *s = cui__android_doc.doc;
+        size_t cap = strlen(s) + 1;
+        jchar *u16 = malloc(cap * 2 * sizeof *u16);
+        if (u16) {
+            ssize_t n = cui__android_utf8_to_utf16(s, u16, (ssize_t)(cap * 2));
+            if (n >= 0) {
+                js = (*env)->NewString(env, u16, (jsize)n);
+                out[0] = cui__android_doc.start_cp;
+                out[1] = cui__android_doc.end_cp;
+                out[2] = cui__android_doc.applied_seq;
+                out[3] = cui__android_doc.password ? 1 : 0;
+            }
+            free(u16);
+        }
+    }
+    pthread_mutex_unlock(&cui__android_doc.lock);
+    if (valid && js && sel) (*env)->SetIntArrayRegion(env, sel, 0, 4, out);
+    return js;
+}
+
+/* caret/selection report from the IME, code point offsets; fire-and-forget tag item */
+__attribute__((visibility("default")))
+void Java_org_cui_hello_CuiActivity_nativeSetSelection(JNIEnv *env, jobject thiz, jint start_cp, jint end_cp) {
+    (void)env; (void)thiz;
+    char tag[32];
+    snprintf(tag, sizeof tag, "\x07%d,%d", (int)start_cp, (int)end_cp);
+    cui__android_textq_push(tag);
+}
+
+/* explicit-range delta from CuiActivity.sync(), Flutter setEditingState shape: delete
+ * del_cp code points at start_cp, insert utf8, then place the caret at base/extent (code
+ * points, -1 = caret after the insert) IN THE SAME atomic edit; queued as the
+ * "\x05<seq>,<start>,<del>:<base>,<extent>\t<utf8>" tag item */
+__attribute__((visibility("default")))
+void Java_org_cui_hello_CuiActivity_nativeReplaceRange(JNIEnv *env, jobject thiz, jint seq, jint start_cp, jint del_cp, jstring text, jint base_cp, jint extent_cp) {
+    (void)thiz;
+    /* NULL text (conversion failure) is a desync, not a deletion: nothing is
+     * queued so the delete count cannot be applied against unknown content;
+     * a converted EMPTY string is a deliberate deletion and queues normally */
+    char *utf8 = text ? cui__android_utf16_to_utf8(env, text) : NULL;
+    if (text && !utf8) return;   /* conversion failure: a desync, not a deletion */
+    size_t n = utf8 ? strlen(utf8) : 0;
+    char *tag = malloc(start_cp >= 0 && del_cp >= 0 ? 72 + n : 1);
+    if (tag) {
+        snprintf(tag, n + 72, "\x05%d,%d,%d:%d,%d\t%s", (int)seq, (int)start_cp, (int)del_cp,
+                 (int)base_cp, (int)extent_cp, utf8 ? utf8 : "");
+        cui__android_textq_push(tag);
+        free(tag);
+    }
+    free(utf8);
+}
+
+/* The IME must be driven from the UI thread; CuiActivity.showKeyboard posts
+ * there, and its CuiInputView is the text-editor view the IME connects to. */
+static void cui__android_show_kb_reset(struct android_app *act) {
+    JNIEnv *env = cui__android_jni(act);
+    if (!env) return;
+    jclass cls = (*env)->GetObjectClass(env, act->activity->clazz);
+    jmethodID m = cls ? (*env)->GetMethodID(env, cls, "resetComposition", "()V") : NULL;
+    if (m && !(*env)->ExceptionCheck(env))
+        (*env)->CallVoidMethod(env, act->activity->clazz, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+}
+
+static void cui__android_show_kb(struct android_app *act, bool show) {
+    JNIEnv *env = cui__android_jni(act);
+    if (!env) return;
+    jclass cls = (*env)->GetObjectClass(env, act->activity->clazz);
+    jmethodID m = cls ? (*env)->GetMethodID(env, cls, show ? "showKeyboard" : "hideKeyboard", "()V") : NULL;
+    if (m && !(*env)->ExceptionCheck(env))
+        (*env)->CallVoidMethod(env, act->activity->clazz, m);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+}
+
 /* ---- lifecycle commands from the glue thread ---- */
 
 static void cui__android_cmd(android_app *act, int32_t cmd) {
@@ -110,6 +919,7 @@ static void cui__android_cmd(android_app *act, int32_t cmd) {
         ANativeWindow *w = act->window;
         a->width = ANativeWindow_getWidth(w);
         a->height = ANativeWindow_getHeight(w);
+        cui__android_window_origin(act);
         /* the software renderer produces BGRA/RGBA8888 pixels */
         ANativeWindow_setBuffersGeometry(w, a->width, a->height, WINDOW_FORMAT_RGBA_8888);
         /* rotation (or any surface loss): the EGL surface died in TERM_WINDOW
@@ -135,7 +945,16 @@ static void cui__android_cmd(android_app *act, int32_t cmd) {
             a->egl_surf = EGL_NO_SURFACE;
         }
         break;
-    case APP_CMD_GAINED_FOCUS: cui_input_focus(app->ui, true); break;
+    case APP_CMD_WINDOW_RESIZED:
+    case APP_CMD_CONFIG_CHANGED:
+        cui__android_window_origin(act);
+        break;
+    case APP_CMD_GAINED_FOCUS:
+        cui_input_focus(app->ui, true);
+        /* the previous editor may still hold a composition: end it and
+         * restart the IME so its composing text cannot reach the new one */
+        cui__android_show_kb_reset(act);
+        break;
     case APP_CMD_LOST_FOCUS: cui_input_focus(app->ui, false); break;
     case APP_CMD_DESTROY: app->running = false; break;
     default: break;
@@ -203,11 +1022,29 @@ static bool cui__android_key_event(cui_app *app, AInputEvent *ev) {
     int32_t action = AKeyEvent_getAction(ev);
     bool down = action == AKEY_EVENT_ACTION_DOWN;
     int32_t meta = AKeyEvent_getMetaState(ev);
-    cui_key k = cui__android_key(AKeyEvent_getKeyCode(ev));
+    int32_t code = AKeyEvent_getKeyCode(ev);
+    /* IME edit actions (clipboard toolbar paste/copy/cut) arrive as these
+     * key codes; map them onto the textedit Ctrl shortcuts */
+    switch (code) {
+    case AKEYCODE_PASTE:    code = AKEYCODE_V; meta |= AMETA_CTRL_ON; break;
+    case AKEYCODE_COPY:     code = AKEYCODE_C; meta |= AMETA_CTRL_ON; break;
+    case AKEYCODE_CUT:      code = AKEYCODE_X; meta |= AMETA_CTRL_ON; break;
+    default: break;
+    }
+    cui_key k = cui__android_key(code);
     int mods = cui__android_mods(meta);
     bool handled = false;
     char text[8] = "";
-    if (down && !(mods & CUI_MOD_CTRL)) {
+    /* CuiActivity's InputConnection delivers soft-keyboard text via JNI;
+     * synthesizing it here too would double every character. Soft-keyboard
+     * events that survive the bridge are only keys the bridge never sees
+     * (enter, arrows, and DEL — after a commit Gboard sends backspace as a
+     * key event instead of deleteSurroundingText). */
+    bool soft_del = AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_SOFT_KEYBOARD
+        && (code == AKEYCODE_DEL || code == AKEYCODE_FORWARD_DEL);
+    if (down && (!(AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_SOFT_KEYBOARD) || soft_del)
+             && code != AKEYCODE_PASTE && code != AKEYCODE_COPY
+             && code != AKEYCODE_CUT && !(mods & CUI_MOD_CTRL)) {
         /* soft-keyboard text: the code point is not exposed by the C API,
          * ask the Java KeyEvent (also for mapped keys, for shifted symbols) */
         android_app *act = cui__a(app)->act;
@@ -255,6 +1092,70 @@ static bool cui__android_key_event(cui_app *app, AInputEvent *ev) {
     return handled;
 }
 
+static int32_t cui__android_win_xy[2];   /* last known window origin on screen */
+static jmethodID cui__android_mid_win, cui__android_mid_dv, cui__android_mid_loc;
+
+/* the NDK exposes no window origin; ask the activity over JNI so split-screen
+ * or offset windows map raw screen coordinates locally. Method IDs are cached
+ * (jmethodID survives class unload for the activity's lifetime) and this runs
+ * only on APP_CMD_INIT_WINDOW / RESIZED / CONFIG_CHANGED, never per event. */
+static void cui__android_window_origin(struct android_app *act) {
+    if (!act) return;
+    JNIEnv *env = cui__android_jni(act);
+    if (!env) return;
+    if (!cui__android_mid_win) {
+        jclass act_cls = (*env)->GetObjectClass(env, act->activity->clazz);
+        if (!act_cls) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return; }
+        cui__android_mid_win = (*env)->GetMethodID(env, act_cls, "getWindow",
+            "()Landroid/view/Window;");
+        (*env)->DeleteLocalRef(env, act_cls);
+    }
+    if (!cui__android_mid_win) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return; }
+    jobject win = (*env)->CallObjectMethod(env, act->activity->clazz, cui__android_mid_win);
+    if (!win) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); return; }
+    if (!cui__android_mid_dv) {
+        jclass win_cls = (*env)->GetObjectClass(env, win);
+        if (win_cls) {
+            cui__android_mid_dv = (*env)->GetMethodID(env, win_cls, "getDecorView",
+                "()Landroid/view/View;");
+            (*env)->DeleteLocalRef(env, win_cls);
+        }
+    }
+    if (!cui__android_mid_dv) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, win); return; }
+    jobject dv = (*env)->CallObjectMethod(env, win, cui__android_mid_dv);
+    if (!dv) { if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, win); return; }
+    if (!cui__android_mid_loc) {
+        jclass dv_cls = (*env)->GetObjectClass(env, dv);
+        if (dv_cls) {
+            cui__android_mid_loc = (*env)->GetMethodID(env, dv_cls, "getLocationOnScreen", "([I)V");
+            (*env)->DeleteLocalRef(env, dv_cls);
+        }
+    }
+    if (cui__android_mid_loc) {
+        jintArray arr = (*env)->NewIntArray(env, 2);
+        jint xy[2] = { 0, 0 };
+        if (arr) {
+            (*env)->CallVoidMethod(env, dv, cui__android_mid_loc, arr);
+            if (!(*env)->ExceptionCheck(env)) {
+                jint *p = (*env)->GetIntArrayElements(env, arr, NULL);
+                if (p) {
+                    xy[0] = p[0]; xy[1] = p[1];
+                    (*env)->ReleaseIntArrayElements(env, arr, p, JNI_ABORT);
+                }
+            } else {
+                (*env)->ExceptionClear(env);
+            }
+            (*env)->DeleteLocalRef(env, arr);
+        }
+        cui__android_win_xy[0] = xy[0];
+        cui__android_win_xy[1] = xy[1];
+    } else if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, dv);
+    (*env)->DeleteLocalRef(env, win);
+}
+
 static void cui__android_motion_event(cui_app *app, AInputEvent *ev) {
     cui__android *a = cui__a(app);
     cui_ctx *ui = app->ui;
@@ -262,6 +1163,26 @@ static void cui__android_motion_event(cui_app *app, AInputEvent *ev) {
     int32_t action = AMotionEvent_getAction(ev);
     int ptr_index = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
     size_t ptr_id = AMotionEvent_getPointerId(ev, ptr_index);
+    /* IME show/hide resizes the window (adjustResize) and the input system
+     * remaps queued events into the NEW size, so mid-gesture coordinates are
+     * off by the keyboard height. If a gesture is down and the window size it
+     * started in no longer matches, drop everything after the down: release
+     * the button at the down position and swallow the rest of the gesture. */
+    if (a->has_pointer) {
+        int w = a->act->window ? ANativeWindow_getWidth(a->act->window) : a->ges_w;
+        int h = a->act->window ? ANativeWindow_getHeight(a->act->window) : a->ges_h;
+        if (w != a->ges_w || h != a->ges_h) {
+            uint32_t base = action & AMOTION_EVENT_ACTION_MASK;
+            /* CANCEL must pass through even after the resize: it is the only
+             * path that ends a gesture the input system abandons */
+            if (base != AMOTION_EVENT_ACTION_UP && base != AMOTION_EVENT_ACTION_CANCEL) return;
+            cui_input_mouse_move(ui, a->down_x / s, a->down_y / s);
+            cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
+            a->has_pointer = false;
+            a->tracked_id = -1;
+            return;
+        }
+    }
     /* track the pointer that went down first so a second finger cannot
      * hijack the mouse position while it is on the screen */
     int idx = 0;
@@ -283,10 +1204,26 @@ static void cui__android_motion_event(cui_app *app, AInputEvent *ev) {
     for (size_t i = 0, n = AMotionEvent_getPointerCount(ev); i < n; i++) {
         if ((int)AMotionEvent_getPointerId(ev, i) == a->tracked_id) { idx = (int)i; break; }
     }
-    float x = AMotionEvent_getX(ev, idx) / s;
-    float y = AMotionEvent_getY(ev, idx) / s;
+    /* window-relative X/Y are unreliable on this device: the input
+     * dispatcher caches the frame from when the IME was open and keeps
+     * remapping taps by the keyboard height long after it closed. Raw
+     * screen coordinates bypass that remap, so they are used everywhere
+     * and made window-relative by subtracting the origin — which is
+     * refreshed on APP_CMD_INIT_WINDOW / RESIZED / CONFIG_CHANGED, so
+     * split-screen, freeform and pop-up windows map correctly too. */
+    int raw_idx = idx;
+    if (AMotionEvent_getRawX(ev, idx) == 0 &&
+        AMotionEvent_getRawX(ev, 0) != 0) raw_idx = 0;   /* per-pointer raw unsupported */
+    float x = (AMotionEvent_getRawX(ev, raw_idx) - (float)cui__android_win_xy[0]) / s;
+    float y = (AMotionEvent_getRawY(ev, raw_idx) - (float)cui__android_win_xy[1]) / s;
     switch (action & AMOTION_EVENT_ACTION_MASK) {
     case AMOTION_EVENT_ACTION_DOWN:
+        if (a->act->window) {
+            a->ges_w = ANativeWindow_getWidth(a->act->window);
+            a->ges_h = ANativeWindow_getHeight(a->act->window);
+        }
+        a->down_x = (int)(x * s);
+        a->down_y = (int)(y * s);
         cui_input_mouse_move(ui, x, y);
         cui_input_mouse_button(ui, CUI_MOUSE_LEFT, true);
         a->has_pointer = true;
@@ -451,6 +1388,10 @@ bool cui__plat_init(cui_app *app) {
     cui_platform_iface pi;
     memset(&pi, 0, sizeof pi);
     pi.user = app;
+    pi.set_clipboard = cui__android_set_clipboard;
+    pi.get_clipboard = cui__android_get_clipboard;
+    pi.set_edit_doc = cui__android_doc_publish;
+    pi.set_text_input_rect = cui__android_text_rect_hook;
     cui_set_platform(app->ui, &pi);
     /* block until the surface exists so the first frame has a size */
     int events = 0;
@@ -520,11 +1461,31 @@ void cui__plat_metrics(cui_app *app, float *w, float *h, float *scale, int *fb_w
 
 void cui__plat_wait(cui_app *app, double timeout) {
     cui__android *a = cui__a(app);
+    /* show/hide the soft keyboard when a text edit gains or loses focus; the
+     * latch avoids spamming the IME every frame */
+    bool wants = cui_wants_keyboard(app->ui);
+    if (wants && !a->kb_shown) {
+        a->kb_shown = true;
+        cui__android_show_kb(a->act, true);
+    } else if (!wants && a->kb_shown) {
+        a->kb_shown = false;
+        cui__android_show_kb(a->act, false);
+    }
     int events = 0;
     struct android_poll_source *src = NULL;
     int ms = timeout < 0 ? -1 : (int)(timeout * 1000);
     int r = ALooper_pollOnce(ms, NULL, &events, (void **)&src);
     if (r >= 0 && src) src->process(a->act, src);
+    cui__android_textq_drain(app);
+    /* a queued replacement is only consumed when the editor applies
+     * ui->ime.replace inside a frame; the wait path can run several times
+     * before that happens, so never submit another replacement while one is
+     * still pending — it would overwrite the first in the one-slot buffer.
+     * A queued selection report (\x07) updates the snapshot's caret inside the
+     * next frame: pushing the document before it is applied would carry the
+     * OLD selection and drag the IME's caret back for a frame */
+    if (!app->ui->ime.replace.set && !cui__android_textq_has_tag('\x07'))
+        cui__android_push_editing_state(a->act);
     if (a->act->destroyRequested) app->running = false;
 }
 

@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 APK=app/build/outputs/apk/debug/app-debug.apk
 
-gradle :app:assembleDebug --no-daemon
+gradle :app:assembleDebug -PCUI_ANDROID_APP=hello --no-daemon
 
 adb install -r "$APK"
-adb shell am start -n org.cui.hello/android.app.NativeActivity
+adb shell am start -n org.cui.hello/org.cui.hello.CuiActivity

@@ -318,6 +318,16 @@ CUI_API void cui_input_scroll(cui_ctx *ui, float dx, float dy);  /* in lines; +d
 CUI_API void cui_input_key(cui_ctx *ui, cui_key key, bool down, int mods);
 CUI_API void cui_input_text(cui_ctx *ui, const char *utf8);
 CUI_API void cui_input_focus(cui_ctx *ui, bool window_focused);
+/* Pending IME edits, applied to the focused text field at the start of the next frame:
+ * set the selection (code point offsets, -1 for the caret-only collapse) and replace a
+ * code point range with text (both latches, one of each per frame). Nothing happens while
+ * no text field is focused; the pending state is dropped then. */
+CUI_API void cui_input_selection(cui_ctx *ui, int start_cp, int end_cp);
+CUI_API void cui_input_replace(cui_ctx *ui, int start_cp, int del_cp, const char *utf8);
+/* Same replace, with the resulting caret (base/extent in code points, -1: caret after the
+ * insert) applied in the same frame — one atomic IME delta, no separate selection report. */
+CUI_API void cui_input_replace_sel(cui_ctx *ui, int start_cp, int del_cp, const char *utf8,
+                                   int base_cp, int extent_cp);
 
 /* Raw multi-touch, for apps and touch-first components. Fingers are numbered
  * by the platform (0 is usually the first finger to land). The mouse API
@@ -372,6 +382,16 @@ typedef struct cui_platform_iface {
     bool (*window_frame)(void *user, cui_window_frame *frame);
     /* Optional: carries out a click on one of cui_title_bar's window buttons. */
     void (*window_button)(void *user, cui_window_button button);
+    /* Optional, for IME-driven platforms: reports the focused text field's document once per
+     * frame as a NUL-terminated UTF-8 copy with its selection in code points. password
+     * marks a password field: the document is a same-length placeholder (one bullet per
+     * code point), so the IME keeps working without ever seeing the characters typed.
+     * edit identifies the focused field (NULL when none): a platform that mirrors the
+     * document compares it frame to frame and can restart the IME when the field changes.
+     * When no eligible field publishes a document this frame (no focused field, or it
+     * lost focus), utf8 is NULL with zero offsets — distinct from a non-NULL pointer to
+     * an empty document, which means an empty focused field. */
+    void (*set_edit_doc)(void *user, const char *utf8, int sel_start_cp, int sel_end_cp, bool password, const void *edit);
 } cui_platform_iface;
 CUI_API void cui_set_platform(cui_ctx *ui, const cui_platform_iface *platform);
 /* For a platform layer whose window_frame hook returns true: what the last frame's cui_title_bar
