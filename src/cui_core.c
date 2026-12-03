@@ -754,7 +754,12 @@ void cui_input_replace(cui_ctx *ui, int start_cp, int del_cp, const char *utf8) 
  * IME's tag no longer needs a separate stale \x07 selection report after every key */
 void cui_input_replace_sel(cui_ctx *ui, int start_cp, int del_cp,
                            const char *utf8, int base_cp, int extent_cp) {
+    /* a desynced range is a bug upstream: reject without touching the pending
+     * replacement delta or its selection endpoints (the frame-end clear still
+     * applies, but a queued selection report survives to be applied itself) */
+    if (start_cp < 0 || del_cp < 0) return;
     cui_input_replace(ui, start_cp, del_cp, utf8);
+    if (!ui->ime.replace.set) return;
     ui->ime.replace.end_sel = base_cp;
     ui->ime.replace.end_sel2 = extent_cp;
 }

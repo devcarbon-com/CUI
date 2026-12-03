@@ -270,7 +270,10 @@ static const char *cui__android_get_clipboard(void *user) {
     if (!env) return "";
     /* PushPopLocalFrame discards every local ref created inside with one pop,
      * so no class/method/string leaks accumulate per clipboard read */
-    if ((*env)->PushLocalFrame(env, 16) != 0) return "";
+    if ((*env)->PushLocalFrame(env, 16) != 0) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return "";
+    }
     jclass ctx_cls = (*env)->GetObjectClass(env, act->activity->clazz);
     /* CLIPBOARD_SERVICE lives on android/content/Context: the field must be read
      * through THAT class — CheckJNI aborts with "static jfieldID not valid for
@@ -328,6 +331,7 @@ static cui_key cui__android_key(int32_t code); /* defined below; used by the tex
 static int cui__android_mods(int32_t meta);    /* defined below; used by the textq drain */
 static void cui__android_show_kb_reset(struct android_app *act); /* defined below; used by the doc publish (field change) */
 static void cui__android_window_origin(struct android_app *act); /* defined below; cmd handler */
+static int cui__android_field_gen; /* defined with the textq: bumped on a field change, stamped onto queued items */
 
 /* ---- IME document mirror (message passing only) ----
  * The core hands the focused field's document here once per frame through the
@@ -380,6 +384,7 @@ static void cui__android_doc_publish(void *user, const char *utf8, int start_cp,
     cui__android_doc.gen++;
     bool field_changed = edit != cui__android_doc.edit;
     cui__android_doc.edit = edit;
+    if (field_changed) cui__android_field_gen++;
     pthread_mutex_unlock(&cui__android_doc.lock);
     /* a different field took focus with the keyboard up: finish the composition and
      * restart the IME so the old field's composing text and offsets cannot reach it */
@@ -396,7 +401,10 @@ static void cui__android_text_rect_hook(void *user, cui_rect caret) {
     cui__android *a = cui__a(app);
     JNIEnv *env = cui__android_jni(a->act);
     if (!env) return;
-    (*env)->PushLocalFrame(env, 8);
+    if ((*env)->PushLocalFrame(env, 8) != 0) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return;
+    }
     jclass cls = (*env)->GetObjectClass(env, a->act->activity->clazz);
     jmethodID m = setCaretRect;
     if (!m) {
@@ -421,15 +429,17 @@ static void cui__android_text_rect_hook(void *user, cui_rect caret) {
  * (arrows, taps, a paste by a hardware shortcut). Fire-and-forget; no JNI reads ui. */
 static void cui__android_push_editing_state(struct android_app *act) {
     pthread_mutex_lock(&cui__android_doc.lock);
-    bool changed = cui__android_doc.changed;
-    cui__android_doc.changed = false;
-    bool valid = cui__android_doc.valid;
     int sc = cui__android_doc.start_cp, ec = cui__android_doc.end_cp;
     int gen = cui__android_doc.gen;
     int seq = cui__android_doc.applied_seq;
-    char *doc = valid && cui__android_doc.doc ? strdup(cui__android_doc.doc) : NULL;
+    char *doc = NULL;
+    /* strdup under the same held lock: only a valid, changed snapshot is copied */
+    if (cui__android_doc.changed && cui__android_doc.valid && cui__android_doc.doc) {
+        cui__android_doc.changed = false;
+        doc = strdup(cui__android_doc.doc);
+    }
     pthread_mutex_unlock(&cui__android_doc.lock);
-    if (!changed || !valid || !doc) return;
+    if (!doc) return;
     JNIEnv *env = cui__android_jni(act);
     if (!env) { free(doc); return; }
     /* NewString (not NewStringUTF): the doc is standard UTF-8, and NewStringUTF
@@ -470,11 +480,23 @@ static void cui__android_push_editing_state(struct android_app *act) {
  * glue thread each frame. A committed string is prefixed with '\x01' so a
  * text whose first byte is a tag byte ("\u00043" pasted from the IME) cannot
  * be mistaken for a command; command items start '\x02', '\x03', '\x05', '\x07'. */
+typedef struct {
+    char *s;
+    int field_gen;   /* cui__android_field_gen when queued: a commit survives a
+                      * focus change only while the field that produced it is
+                      * still the one publishing the document */
+} cui__android_qitem;
+
 static struct {
     pthread_mutex_t lock;
-    char **items;
+    cui__android_qitem *items;
     int head, tail, cap;   /* ring of `cap` slots; cap-1 in use */
 } cui__android_textq = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0 };
+
+/* bumped whenever a DIFFERENT edit publishes the document: queued items from
+ * the old field (typed text, composing deletes, selection reports) must never
+ * be consumed by the new one */
+static int cui__android_field_gen;
 
 /* grows the ring instead of dropping items: a lost deletion or a lost
  * composition rewrite desyncs the screen from the IME with no recovery */
@@ -487,7 +509,7 @@ static bool cui__android_textq_push(const char *utf8) {
         int newcap = cap ? cap * 2 : 16;
         /* separate allocation: the wrapped ring must be copied in logical
          * order, which realloc cannot do in place */
-        char **grown = malloc((size_t)newcap * sizeof *grown);
+        cui__android_qitem *grown = malloc((size_t)newcap * sizeof *grown);
         if (grown) {
             for (int i = 0; i < used; i++)
                 grown[i] = cui__android_textq.items[(cui__android_textq.head + i) % cap];
@@ -502,7 +524,8 @@ static bool cui__android_textq_push(const char *utf8) {
     if (used < cap - 1) {
         char *dup = strdup(utf8);
         if (dup) {
-            cui__android_textq.items[cui__android_textq.tail] = dup;
+            cui__android_textq.items[cui__android_textq.tail].s = dup;
+            cui__android_textq.items[cui__android_textq.tail].field_gen = cui__android_field_gen;
             cui__android_textq.tail = (cui__android_textq.tail + 1) % cui__android_textq.cap;
             ok = true;
         }
@@ -531,7 +554,7 @@ static void cui__android_textq_push_front(char *item) {
         int newcap = cap ? cap * 2 : 16;
         /* separate allocation: the wrapped ring must be copied in logical
          * order, which realloc cannot do in place */
-        char **grown = malloc((size_t)newcap * sizeof *grown);
+        cui__android_qitem *grown = malloc((size_t)newcap * sizeof *grown);
         if (grown) {
             for (int i = 0; i < used; i++)
                 grown[i] = cui__android_textq.items[(cui__android_textq.head + i) % cap];
@@ -545,7 +568,8 @@ static void cui__android_textq_push_front(char *item) {
     }
     if (used < cap - 1) {
         cui__android_textq.head = (cui__android_textq.head + cap - 1) % cap;
-        cui__android_textq.items[cui__android_textq.head] = item;
+        cui__android_textq.items[cui__android_textq.head].s = item;
+        cui__android_textq.items[cui__android_textq.head].field_gen = cui__android_field_gen;
         ok = true;
     }
     pthread_mutex_unlock(&cui__android_textq.lock);
@@ -562,7 +586,7 @@ static bool cui__android_textq_has_tag(char tag) {
     pthread_mutex_lock(&cui__android_textq.lock);
     int cap = cui__android_textq.cap;
     for (int i = cui__android_textq.head; cap && i != cui__android_textq.tail; i = (i + 1) % cap) {
-        char *it = cui__android_textq.items[i];
+        char *it = cui__android_textq.items[i].s;
         if (it && *it == tag) { found = true; break; }
     }
     pthread_mutex_unlock(&cui__android_textq.lock);
@@ -576,6 +600,15 @@ static bool cui__android_textq_has_tag(char tag) {
 static char *cui__android_pending_text;   /* oldest unaccepted commit tail */
 static size_t cui__android_pending_off;
 
+/* a long \x05 replacement's remainder: it is queued at the insertion position
+ * the core reports (ui->ime.doc_start_cp) after the preceding chunk applied,
+ * not at a position derived from byte counts; only the final chunk applies
+ * sel_base/sel_ext. Dropped if the core rejected the preceding chunk. */
+static struct {
+    char *text;          /* remaining insert text, owned */
+    int delta_seq, sel_base, sel_ext;
+} cui__android_pending_rest;
+
 /* largest prefix of s[..max] that ends on a UTF-8 character boundary */
 static size_t cui__android_text_chunk(const char *s, size_t n, size_t max) {
     if (n <= max) return n;
@@ -586,19 +619,8 @@ static size_t cui__android_text_chunk(const char *s, size_t n, size_t max) {
 
 static void cui__android_textq_drain(cui_app *app) {
     for (;;) {
-        pthread_mutex_lock(&cui__android_textq.lock);
-        /* occupancy, not a null sentinel: a slot can only be empty because
-         * the drain nulled it, which head!=tail already excludes */
-        if (cui__android_textq.head == cui__android_textq.tail) {
-            pthread_mutex_unlock(&cui__android_textq.lock);
-            return;
-        }
-        char *item = cui__android_textq.items[cui__android_textq.head];
-        cui__android_textq.items[cui__android_textq.head] = NULL;
-        cui__android_textq.head = (cui__android_textq.head + 1) % cui__android_textq.cap;
-        pthread_mutex_unlock(&cui__android_textq.lock);
-        /* deferred commit tail: one bounded chunk per frame, before the
-         * queued events that arrived after it */
+        /* deferred commit tail: one bounded chunk per frame, serviced even when
+         * the ring is empty, so the commit completes without another keystroke */
         if (cui__android_pending_text) {
             size_t len = strlen(cui__android_pending_text);
             size_t chunk = cui__android_text_chunk(cui__android_pending_text + cui__android_pending_off,
@@ -611,8 +633,58 @@ static void cui__android_textq_drain(cui_app *app) {
                 cui__android_pending_text = NULL;
                 cui__android_pending_off = 0;
             }
-            cui__android_textq_push_front(item);
             return;
+        }
+        /* a long replacement's remainder, now that the core consumed the
+         * preceding chunk (ui->ime.replace.set was cleared by the frame) */
+        if (cui__android_pending_rest.text) {
+            if (app->ui->ime.replace.set) return;   /* previous chunk still pending */
+            pthread_mutex_lock(&cui__android_doc.lock);
+            bool doc_changed = cui__android_doc.changed;
+            pthread_mutex_unlock(&cui__android_doc.lock);
+            if (!doc_changed) {
+                /* the core rejected the preceding chunk: the remaining chunks
+                 * would be appended against a desynced caret — drop them */
+                free(cui__android_pending_rest.text);
+                cui__android_pending_rest.text = NULL;
+                return;
+            }
+            /* the core reported this insertion position when it applied the
+             * preceding chunk last frame */
+            int pos = app->ui->ime.doc_start_cp;
+            char tag[96];
+            snprintf(tag, sizeof tag, "\x05%d,%d,0:%d,%d\t",
+                     cui__android_pending_rest.delta_seq, pos,
+                     cui__android_pending_rest.sel_base, cui__android_pending_rest.sel_ext);
+            char *joined = malloc(strlen(tag) + strlen(cui__android_pending_rest.text) + 1);
+            if (joined) {
+                strcpy(joined, tag);
+                strcat(joined, cui__android_pending_rest.text);
+                cui__android_textq_push_front(joined);
+            }
+            free(cui__android_pending_rest.text);
+            cui__android_pending_rest.text = NULL;
+            continue;   /* the requeued item is drained next iteration */
+        }
+        pthread_mutex_lock(&cui__android_textq.lock);
+        /* occupancy, not a null sentinel: a slot can only be empty because
+         * the drain nulled it, which head!=tail already excludes */
+        if (cui__android_textq.head == cui__android_textq.tail) {
+            pthread_mutex_unlock(&cui__android_textq.lock);
+            return;
+        }
+        char *item = cui__android_textq.items[cui__android_textq.head].s;
+        int item_gen = cui__android_textq.items[cui__android_textq.head].field_gen;
+        cui__android_textq.items[cui__android_textq.head].s = NULL;
+        cui__android_textq.head = (cui__android_textq.head + 1) % cui__android_textq.cap;
+        pthread_mutex_unlock(&cui__android_textq.lock);
+        /* the field that produced this item no longer publishes the document:
+         * a commit, composing delete or selection report from the OLD field must
+         * never land in the NEW one (cui__android_show_kb_reset restarted the
+         * IME for exactly this reason) */
+        if (item_gen != cui__android_field_gen) {
+            free(item);
+            continue;
         }
         if (*item == '\x02') {
             /* the Java side replaced its composing span: delete the chars it
@@ -691,19 +763,18 @@ static void cui__android_textq_drain(cui_app *app) {
                     if (first) {
                         snprintf(first, cut + 80, "\x05%d,%d,%d:%d,%d\t%.*s",
                                  delta_seq, start, del, start + cps, start + cps, (int)cut, ins);
-                        char *rest = malloc(ilen - cut + 96);
+                        /* the remainder is queued at the insertion position the
+                         * core REPORTS after this chunk applies (doc_start_cp),
+                         * not at a position derived from counts: selection
+                         * normalization, filtered characters or a rejected
+                         * chunk would desync a precomputed offset. Only the
+                         * LAST chunk applies the final selection. */
+                        char *rest = strdup(ins + cut);
                         if (rest) {
-                            /* only the LAST chunk applies the final selection: each
-                             * remainder keeps the requested sel_base/sel_ext so
-                             * repeated splits still end at the requested caret; the
-                             * temporary caret applies only to the chunk submitted
-                             * this frame */
-                            snprintf(rest, ilen - cut + 96, "\x05%d,%d,0:%d,%d\t%s",
-                                     delta_seq, start + cps, sel_base, sel_ext, ins + cut);
-                            /* the tail stays ahead of events queued after it until
-                             * the whole replacement is consumed: push it to the
-                             * FRONT of the queue */
-                            cui__android_textq_push_front(rest);
+                            cui__android_pending_rest.text = rest;
+                            cui__android_pending_rest.delta_seq = delta_seq;
+                            cui__android_pending_rest.sel_base = sel_base;
+                            cui__android_pending_rest.sel_ext = sel_ext;
                         }
                         free(item);
                         /* apply the FIRST chunk this frame by re-parsing the bounded
@@ -734,8 +805,14 @@ static void cui__android_textq_drain(cui_app *app) {
                 else cui_input_replace_sel(app->ui, start, del, ins, sel_base, sel_ext);
                 if (delta_seq >= 0) {
                     pthread_mutex_lock(&cui__android_doc.lock);
-                    if (delta_seq > cui__android_doc.applied_seq)
+                    if (delta_seq > cui__android_doc.applied_seq) {
                         cui__android_doc.applied_seq = delta_seq;
+                        /* the ack must reach Java even when the document ended up
+                         * unchanged: its snapshot carries applied_seq, and a
+                         * Java-side deltaSeq >= seq would drop every snapshot
+                         * native takes until the ack is delivered */
+                        cui__android_doc.changed = true;
+                    }
                     pthread_mutex_unlock(&cui__android_doc.lock);
                 }
             }
@@ -759,7 +836,13 @@ static void cui__android_textq_drain(cui_app *app) {
              * frames by the pending-text path above */
             const char *text = item + 1;
             size_t len = strlen(text);
-            if (len > 200) {
+            /* the frame's remaining capacity is CUMULATIVE: earlier input this
+             * frame (a chunk of a long commit, a composing-span rewrite) has
+             * already filled part of ui->text_in. A commit that does not fit is
+             * RETAINED in order ahead of later input for the next frame, not
+             * dropped by cui_input_text's silent overflow */
+            size_t room = (size_t)(sizeof(app->ui->text_in) - 1) - app->ui->text_in_len;
+            if (len > 200 || len > room) {
                 free(cui__android_pending_text);
                 cui__android_pending_text = strdup(text);
                 cui__android_pending_off = 0;
@@ -1134,22 +1217,23 @@ static void cui__android_window_origin(struct android_app *act) {
     }
     if (cui__android_mid_loc) {
         jintArray arr = (*env)->NewIntArray(env, 2);
-        jint xy[2] = { 0, 0 };
         if (arr) {
             (*env)->CallVoidMethod(env, dv, cui__android_mid_loc, arr);
             if (!(*env)->ExceptionCheck(env)) {
                 jint *p = (*env)->GetIntArrayElements(env, arr, NULL);
                 if (p) {
-                    xy[0] = p[0]; xy[1] = p[1];
+                    jint nx[2] = { p[0], p[1] };
                     (*env)->ReleaseIntArrayElements(env, arr, p, JNI_ABORT);
+                    /* cache only after both coordinates read successfully: a
+                     * failed getLocationOnScreen keeps the previous origin */
+                    cui__android_win_xy[0] = nx[0];
+                    cui__android_win_xy[1] = nx[1];
                 }
             } else {
                 (*env)->ExceptionClear(env);
             }
             (*env)->DeleteLocalRef(env, arr);
         }
-        cui__android_win_xy[0] = xy[0];
-        cui__android_win_xy[1] = xy[1];
     } else if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
     }
@@ -1192,6 +1276,8 @@ static void cui__android_motion_event(cui_app *app, AInputEvent *ev) {
         a->tracked_id = (int)ptr_id;
         break;
     case AMOTION_EVENT_ACTION_POINTER_UP:
+        /* only the tracked finger's lift ends the mouse press: another
+         * finger's POINTER_UP must not release it */
         if ((int)ptr_id == a->tracked_id) {
             cui_input_mouse_button(ui, CUI_MOUSE_LEFT, false);
             a->has_pointer = false;
@@ -1213,8 +1299,9 @@ static void cui__android_motion_event(cui_app *app, AInputEvent *ev) {
      * refreshed on APP_CMD_INIT_WINDOW / RESIZED / CONFIG_CHANGED, so
      * split-screen, freeform and pop-up windows map correctly too. */
     int raw_idx = idx;
-    if (AMotionEvent_getRawX(ev, idx) == 0 &&
-        AMotionEvent_getRawX(ev, 0) != 0) raw_idx = 0;   /* per-pointer raw unsupported */
+    /* per-pointer raw coordinates are used by their matched index: some devices
+     * legitimately report X==0 (finger at the screen's left edge), which must
+     * not switch to pointer 0's coordinates */
     float x = (AMotionEvent_getRawX(ev, raw_idx) - (float)cui__android_win_xy[0]) / s;
     float y = (AMotionEvent_getRawY(ev, raw_idx) - (float)cui__android_win_xy[1]) / s;
     switch (action & AMOTION_EVENT_ACTION_MASK) {

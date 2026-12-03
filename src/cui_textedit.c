@@ -661,22 +661,26 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
         } else {
         cui__undo_push_kind(ui, c.e, c.buf, 1);
         cui__delete_range(c.buf, &c.len, a, b);
-        cui__insert(c.buf, &c.len, c.cap, a, tmp, n, c.multiline);
+        int ins = cui__insert(c.buf, &c.len, c.cap, a, tmp, n, c.multiline);
         /* the buffer changed length: wrap the lines again BEFORE move keys run,
          * so up/down/home/end use line boundaries of the updated buffer */
         if (c.multiline) c.nlines = cui__edit_lines(ui, c.font, c.size, c.buf, c.len, c.area.w, c.password, &c.lines);
         /* the delta carries the resulting selection (Flutter setEditingState shape):
-         * base/extent override the caret-after-insert default */
+         * base/extent override the default caret-after-insert; base keeps its
+         * direction (base != extent stays reversed — the active caret moves with
+         * Shift+Left from the right end) */
         int end_cp = ui->ime.replace.end_sel >= 0 ? ui->ime.replace.end_sel
-                     : ui->ime.replace.start + cui__cp_count(tmp, n);
+                     : cui__cp_count(c.buf, a + ins);
         int ext_cp = ui->ime.replace.end_sel2 >= 0 ? ui->ime.replace.end_sel2 : end_cp;
-        int eb = cui__cp_to_byte(c.buf, CUI_MAX(end_cp, ext_cp));
-        int ab = cui__cp_to_byte(c.buf, CUI_MIN(end_cp, ext_cp));
-        if (eb < 0) eb = c.len;
-        if (ab < 0) ab = eb;
-        c.e->cursor = eb;
+        int ab = cui__cp_to_byte(c.buf, end_cp);
+        int eb = cui__cp_to_byte(c.buf, ext_cp);
+        if (ab < 0) ab = c.len;
+        if (eb < 0) eb = ab;
         c.e->anchor = ab;
+        c.e->cursor = eb;
         c.edited = true;
+        /* consumed: a later field must not apply it again this frame */
+        ui->ime.replace.set = false;
         /* the delta carries the resulting caret: a selection report the IME
          * queued before this replacement is stale against it */
         ui->ime.select.set = false;
@@ -689,6 +693,8 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
             c.e->cursor = b;
             c.e->anchor = a;
             c.moved = true;
+            /* consumed: a later field must not apply it again this frame */
+            ui->ime.select.set = false;
         }
     }
 
@@ -726,10 +732,11 @@ static cui__edit_result cui__edit_logic(cui_ctx *ui, cui_id id, cui_edit_state *
         ui->ime.doc_end_cp = CUI_MAX(cp_cursor, cp_anchor);
         int doc_n;
         if (pw_field) {
-            /* same-length placeholder: one bullet (3 UTF-8 bytes) per code point,
-             * so IME offsets stay in step with the real buffer while the
-             * characters typed never reach the IME */
-            doc_n = 3 * CUI_MAX(cp_cursor, cp_anchor) + 1;
+            /* same-length placeholder: one bullet (3 UTF-8 bytes) per code point
+             * of the WHOLE document, so IME offsets stay in step with the real
+             * buffer while the characters typed never reach the IME; the caret
+             * offsets above are for the selection only */
+            doc_n = 3 * cui__cp_count(buf, (int)strlen(buf)) + 1;
             if (doc_n > ui->ime.doc_cap) {
                 int cap = ui->ime.doc_cap ? ui->ime.doc_cap : 256;
                 while (cap < doc_n) cap *= 2;

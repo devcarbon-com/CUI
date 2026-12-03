@@ -178,7 +178,7 @@ public class CuiActivity extends NativeActivity {
             if (b < 0) b = lastSelEnd;
             int compS = getComposingSpanStart(buf), compE = getComposingSpanEnd(buf);
             if (compS < 0 || compE <= compS) compS = compE = -1;
-            if (textChanged && !mirrorActive && !doc.equals(lastDoc)) {
+            if (textChanged && !doc.equals(lastDoc)) {
                 /* a material local edit: any deferred snapshot is stale against the
                  * new document and must not overwrite it */
                 editGen++;
