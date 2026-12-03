@@ -326,6 +326,7 @@ static const char *cui__android_get_clipboard(void *user) {
 
 static cui_key cui__android_key(int32_t code); /* defined below; used by the textq drain */
 static int cui__android_mods(int32_t meta);    /* defined below; used by the textq drain */
+static void cui__android_show_kb_reset(struct android_app *act); /* defined below; used by the doc publish (field change) */
 static void cui__android_window_origin(struct android_app *act); /* defined below; cmd handler */
 
 /* ---- IME document mirror (message passing only) ----
