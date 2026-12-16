@@ -39,6 +39,7 @@
 
 #include "cui/cui.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -640,6 +641,33 @@ struct cui_ctx {
     uint8_t kpressed[CUI_KEY_COUNT];
     int mods;
     char text_in[256]; int text_in_len;
+    /* IME bridge: the platform layer queues edits between frames (applied to the
+     * focused edit inside the frame), and the focused edit's document is mirrored back
+     * over the set_edit_doc hook. Offsets are in code points. The document is growable:
+     * the IME must see the WHOLE document (Flutter's setEditingState model) so every
+     * offset shares one coordinate space — a truncated window would need translating.
+     * A password field mirrors a same-length placeholder (edit_doc_password). */
+    struct {
+        /* text of the pending cui_input_replace (bounded like the per-frame text_in buffer) */
+        char text[256];
+        struct { int start, del, end_sel, end_sel2; bool set; } replace;   /* end_sel/base + end_sel2/extent: caret after the edit, Flutter setEditingState shape (-1: caret after insert) */
+        struct { int start, end; bool set; } select;
+        char *doc;
+        int doc_cap;
+        /* base/extent of the published selection in code points (base keeps its
+         * direction, extent is the active caret end) */
+        int doc_base_cp, doc_ext_cp;
+        /* code point end of the last applied replacement's inserted text (the
+         * default caret-after-insert position); the platform's chunked
+         * continuation queues the next chunk at this offset */
+        int ins_end_cp;
+        /* the edit that published the document: validated against the final
+         * focus before the snapshot leaves the frame */
+        const void *doc_edit;
+        cui_id doc_field;          /* the field that published: checked against the final focus */
+        bool doc_valid;
+        bool doc_password;         /* the published document is a placeholder mirror */
+    } ime;
     bool window_focused;
     bool input_this_frame;
 
