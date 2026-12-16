@@ -265,6 +265,8 @@ cui_ctx *cui_create(const cui_ctx_desc *desc) {
 
 void cui_destroy(cui_ctx *ui) {
     if (!ui) return;
+    cui__free(ui, ui->ime.doc);
+    ui->ime.doc = NULL; ui->ime.doc_cap = 0;
     if (ui->emoji_hook) ui->emoji_hook(ui, 2);
     cui__fonts_shutdown(ui);
     for (int i = 0; i < ui->state_count; i++) {
@@ -756,6 +758,52 @@ void cui_input_text(cui_ctx *ui, const char *utf8) {
     cui__poke(ui);
 }
 
+/* Pending IME edits from the platform layer (queued between frames by the backend and
+ * applied to the focused edit inside the frame by cui__edit_logic). Offsets are in code
+ * points; the selection may be a caret (start == end). */
+void cui_input_selection(cui_ctx *ui, int start_cp, int end_cp) {
+    ui->ime.select.start = start_cp;
+    ui->ime.select.end = end_cp;
+    ui->ime.select.set = true;
+    cui__poke(ui);
+}
+
+/* Queue one replacement, or reject it whole: a desynced range, an overflowing
+ * start + del, or an insert longer than the buffer the core applies it through
+ * never changes a pending replacement. The caller keeps the full deletion
+ * request and sends the insert in chunks instead of losing it to a truncation. */
+static bool cui__ime_replace(cui_ctx *ui, int start_cp, int del_cp, const char *utf8) {
+    if (start_cp < 0 || del_cp < 0 || del_cp > INT_MAX - start_cp) return false;
+    const char *src = utf8 ? utf8 : "";
+    size_t n = strlen(src);
+    if (n >= sizeof ui->ime.text) return false;
+    ui->ime.replace.start = start_cp;
+    ui->ime.replace.del = del_cp;
+    ui->ime.replace.end_sel = -1;   /* caret after insert unless overridden below */
+    ui->ime.replace.end_sel2 = -1;
+    ui->ime.replace.set = true;
+    memcpy(ui->ime.text, src, n);
+    ui->ime.text[n] = 0;
+    return true;
+}
+
+void cui_input_replace(cui_ctx *ui, int start_cp, int del_cp, const char *utf8) {
+    if (cui__ime_replace(ui, start_cp, del_cp, utf8)) cui__poke(ui);
+}
+
+/* one nativeReplaceRange call: replace a code point range and place the resulting caret
+ * (base/extent in code points) in the same frame, Flutter setEditingState shape; the
+ * IME's tag no longer needs a separate stale \x07 selection report after every key */
+void cui_input_replace_sel(cui_ctx *ui, int start_cp, int del_cp,
+                           const char *utf8, int base_cp, int extent_cp) {
+    /* a rejected replacement leaves the pending delta and its selection
+     * endpoints untouched (a queued selection report survives to be applied) */
+    if (!cui__ime_replace(ui, start_cp, del_cp, utf8)) return;
+    ui->ime.replace.end_sel = base_cp;
+    ui->ime.replace.end_sel2 = extent_cp;
+    cui__poke(ui);
+}
+
 void cui_input_focus(cui_ctx *ui, bool focused) {
     const cui_input_event event = { .kind = CUI_INPUT_FOCUS, .focused = focused };
     if (cui__input_handled(ui, &event)) return;
@@ -1211,10 +1259,55 @@ void cui_end_frame(cui_ctx *ui) {
     cui__paint(ui);
 
     ui->edit_prev = ui->edit != NULL;
+    /* Deferred component focus (a request made during the frame) is applied HERE, before
+     * the IME document is published: the document must go out for the field that is
+     * focused when the frame ends, not the one that was focused while it was built. */
+    {
+        cui_id owner = ui->component_input.focus_owner;
+        cui_id request = ui->component_input.focus_request;
+        if (owner || request) {
+            bool owner_present = false, request_present = false;
+            for (int i = 0; i < ui->focus_count; i++) {
+                const cui__focus_entry *entry = &ui->focus_order[i];
+                if (!entry->component_input) continue;
+                if (entry->id == owner) owner_present = true;
+                if (entry->id == request) request_present = true;
+            }
+            if (!owner_present && ui->focus == owner) ui->focus = 0;
+            if (request_present) {
+                if (ui->focus != request) cui_request_redraw(ui);
+                ui->focus = request;
+                owner = request;
+            }
+            ui->component_input.focus_owner = ui->focus == owner ? owner : 0;
+            ui->component_input.focus_request = 0;
+        }
+    }
+    /* IME document mirror: a fresh copy of the focused edit's document each frame, handed
+     * to the platform over the set_edit_doc hook. Nothing is retained in the struct: the
+     * hook's copy is the only thing that escapes the frame. */
+    const char *doc = NULL;
+    int sel_a = 0, sel_b = 0;
+    bool pw = false;
+    /* only the field that is STILL focused publishes: a snapshot taken before a
+     * focus change (cui_focus_id(ui, 0) or another field taking focus later in
+     * the frame) would hand the IME a document no editor owns any more */
+    if (ui->platform.set_edit_doc && ui->ime.doc_valid
+            && ui->ime.doc_edit == ui->edit && ui->ime.doc_field == ui->focus) {
+        doc = ui->ime.doc;
+        sel_a = ui->ime.doc_base_cp;
+        sel_b = ui->ime.doc_ext_cp;
+        pw = ui->ime.doc_password;
+    }
+    ui->ime.doc_valid = false;
+    if (ui->platform.set_edit_doc)
+        ui->platform.set_edit_doc(ui->platform.user, doc, sel_a, sel_b, pw, ui->edit);
     /* caret blink, tooltips and toasts ask for wakeups through ui->wakeup */
     if (ui->edit) cui__wake_in(ui, 0.53f - (float)fmod(ui->time - ui->caret_time, 0.53));
 
     /* clear per frame input */
+    ui->ime.select.set = false;
+    ui->ime.replace.set = false;
     for (int i = 0; i < 3; i++) { ui->mpressed[i] = false; ui->mreleased[i] = false; }
     for (int i = 0; i < CUI_TOUCH_MAX; i++) { ui->tpressed[i] = false; ui->treleased[i] = false; }
     ui->scroll_dx = ui->scroll_dy = 0;
@@ -1243,25 +1336,6 @@ void cui_end_frame(cui_ctx *ui) {
     dd->height_px = (int)(ui->vh * ui->scale + 0.5f);
     dd->clear_color = ui->theme.colors[CUI_TOKEN_BACKGROUND];
     dd->font_atlas = ui->atlas_tex;
-    cui_id owner = ui->component_input.focus_owner;
-    cui_id request = ui->component_input.focus_request;
-    if (owner || request) {
-        bool owner_present = false, request_present = false;
-        for (int i = 0; i < ui->focus_count; i++) {
-            const cui__focus_entry *entry = &ui->focus_order[i];
-            if (!entry->component_input) continue;
-            if (entry->id == owner) owner_present = true;
-            if (entry->id == request) request_present = true;
-        }
-        if (!owner_present && ui->focus == owner) ui->focus = 0;
-        if (request_present) {
-            if (ui->focus != request) cui_request_redraw(ui);
-            ui->focus = request;
-            owner = request;
-        }
-        ui->component_input.focus_owner = ui->focus == owner ? owner : 0;
-        ui->component_input.focus_request = 0;
-    }
     ui->in_frame = false;
 }
 
